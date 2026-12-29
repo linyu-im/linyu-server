@@ -1,6 +1,8 @@
 package dao
 
 import (
+	"errors"
+
 	driveModel "github.com/linyu-im/linyu-server/linyu-cloud-drive/pkg/model"
 	driveResult "github.com/linyu-im/linyu-server/linyu-cloud-drive/pkg/result"
 	commondb "github.com/linyu-im/linyu-server/linyu-common/pkg/db"
@@ -83,6 +85,11 @@ func (d *spaceFileDao) DeleteByIds(db *gorm.DB, ids []string) error {
 	return db.Where("id IN ?", ids).Delete(&driveModel.SpaceFile{}).Error
 }
 
+func (d *spaceFileDao) DeleteDescendants(db *gorm.DB, spaceID, path string) error {
+	return db.Where("space_id = ? AND path LIKE ?", spaceID, path+"/%").
+		Delete(&driveModel.SpaceFile{}).Error
+}
+
 func (d *spaceFileDao) ListByIds(db *gorm.DB, ids []string) ([]*driveModel.SpaceFile, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -150,6 +157,32 @@ func (d *spaceFileDao) ClearDeletedAtByIds(db *gorm.DB, ids []string) error {
 		Updates(map[string]interface{}{"deleted_at": nil}).Error
 }
 
+// ListRestorableDescendants 只跟随本次回收的目录。更早单独删除的子项有自己的
+// 回收记录，因此它和整棵子树都留在回收站。兼容旧版只软删父目录的记录。
+func (d *spaceFileDao) ListRestorableDescendants(tx *gorm.DB, dir *driveModel.SpaceFile) ([]*driveModel.SpaceFile, error) {
+	var descendants []*driveModel.SpaceFile
+	err := tx.Unscoped().Table("t_space_file AS f").
+		Select("f.id, f.parent_id, f.is_dir, f.file_size").
+		Joins("LEFT JOIN t_space_recycle AS r ON r.space_id = f.space_id AND r.space_file_id = f.id AND r.deleted_at IS NULL").
+		Where("f.space_id = ? AND f.path LIKE ? AND r.id IS NULL", dir.SpaceID, dir.Path+"/%").
+		Order("f.path ASC").Find(&descendants).Error
+	if err != nil {
+		return nil, err
+	}
+	parents := map[string]bool{dir.ID: true}
+	result := descendants[:0]
+	for _, file := range descendants {
+		if !parents[file.ParentID] {
+			continue
+		}
+		if file.IsDir {
+			parents[file.ID] = true
+		}
+		result = append(result, file)
+	}
+	return result, nil
+}
+
 func (d *spaceFileDao) ListSelfAndDescendantsUnscoped(db *gorm.DB, spaceId string, id string, path string) ([]*driveModel.SpaceFile, error) {
 	var list []*driveModel.SpaceFile
 	if err := db.Unscoped().
@@ -179,13 +212,20 @@ func (d *spaceFileDao) UnscopedDeleteByIds(db *gorm.DB, ids []string) error {
 }
 
 func (d *spaceFileDao) UpdateMove(db *gorm.DB, id, parentId, newPath string, newLevel int) error {
-	return db.Model(&driveModel.SpaceFile{}).
+	result := db.Model(&driveModel.SpaceFile{}).
 		Where("id = ?", id).
 		Updates(map[string]interface{}{
 			"parent_id": parentId,
 			"path":      newPath,
 			"level":     newLevel,
-		}).Error
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("param.error")
+	}
+	return nil
 }
 
 func (d *spaceFileDao) UpdateName(db *gorm.DB, id, fileName string, fileType, fileCategory string, updateTypeMeta bool) error {

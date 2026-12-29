@@ -27,24 +27,29 @@ func (s spaceFileService) CreateUserFileFromPhysicalFile(userId string,
 	param *driveParam.UploadFileInfoParam,
 	physicalFile *driveModel.PhysicalFile) error {
 
+	if physicalFile == nil || param.FileSize <= 0 || param.FileSize != physicalFile.FileSize {
+		return errors.New("param.error")
+	}
 	space, err := SpaceService.GetOrCreateUserSpace(userId)
 	if err != nil {
 		return err
 	}
-	parentFile, err := s.VerifyDirPermission(param.ParentID, space.ID, userId)
-	if err != nil {
-		return err
-	}
-	path := ""
-	level := 0
-	parentId := "root"
-	if parentFile != nil {
-		path = parentFile.Path
-		parentId = parentFile.ID
-		level = parentFile.Level
-	}
-
-	err = db.RDB.Transaction(func(tx *gorm.DB) error {
+	return db.RDB.Transaction(func(tx *gorm.DB) error {
+		if err := driveDao.SpaceDao.IncUsedBytesById(tx, space.ID, param.FileSize, 1); err != nil {
+			return err
+		}
+		parentFile, err := verifyDir(tx, param.ParentID, space.ID)
+		if err != nil {
+			return err
+		}
+		path := ""
+		level := 0
+		parentId := "root"
+		if parentFile != nil {
+			path = parentFile.Path
+			parentId = parentFile.ID
+			level = parentFile.Level
+		}
 		id := utils.GenerateSfIDString()
 		ext := strings.TrimPrefix(filepath.Ext(param.FileName), ".")
 		spaceFile := &driveModel.SpaceFile{
@@ -62,23 +67,12 @@ func (s spaceFileService) CreateUserFileFromPhysicalFile(userId string,
 			ParentID:            parentId,
 		}
 		// 创建存储关系
-		err := driveDao.SpaceFileDao.Create(tx, spaceFile)
-		if err != nil {
+		if err := driveDao.SpaceFileDao.Create(tx, spaceFile); err != nil {
 			return err
 		}
 		// 物理文件引用数加1
-		err = driveDao.PhysicalFileDao.FileRefIncById(tx, physicalFile.ID)
-		if err != nil {
-			return err
-		}
-		// 累加空间已用容量
-		err = driveDao.SpaceDao.IncUsedBytesById(tx, space.ID, param.FileSize, 1)
-		if err != nil {
-			return err
-		}
-		return nil
+		return driveDao.PhysicalFileDao.FileRefIncById(tx, physicalFile.ID)
 	})
-	return err
 }
 
 func (s spaceFileService) VerifySpacePermission(spaceId, userId string) (*driveModel.Space, error) {
@@ -100,10 +94,14 @@ func (s spaceFileService) VerifySpacePermission(spaceId, userId string) (*driveM
 }
 
 func (s spaceFileService) VerifyDirPermission(parentID, spaceId, userId string) (*driveModel.SpaceFile, error) {
+	return verifyDir(db.RDB, parentID, spaceId)
+}
+
+func verifyDir(tx *gorm.DB, parentID, spaceId string) (*driveModel.SpaceFile, error) {
 	if parentID == "root" {
 		return nil, nil
 	}
-	file := driveDao.SpaceFileDao.GetById(db.RDB, parentID)
+	file := driveDao.SpaceFileDao.GetById(tx, parentID)
 	if file == nil || file.SpaceID != spaceId || !file.IsDir {
 		return nil, errors.New("param.error")
 	}

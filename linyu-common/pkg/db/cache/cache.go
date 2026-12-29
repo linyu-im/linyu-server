@@ -16,6 +16,11 @@ type Cache interface {
 	SAdd(key string, expiration time.Duration, members ...interface{}) error
 	SRem(key string, members ...interface{}) error
 	SMembers(key string) ([]string, error)
+	HGet(key, field string) (string, error)
+	HGetAll(key string) (map[string]string, error)
+	// UpdateHashIf 仅在 guard 字段与预期匹配时原子更新字段并续期。空预期表示新建，
+	// 空 map 仅续期，nil 删除整个键。
+	UpdateHashIf(key, guard, expected string, changes map[string]string, ttl time.Duration) (bool, error)
 	// SetIfGreater 仅当 newValue 数值大于当前值（或不存在）时写入，用于分布式下安全更新最大值
 	SetIfGreater(key string, newValue string, expiration time.Duration) error
 }

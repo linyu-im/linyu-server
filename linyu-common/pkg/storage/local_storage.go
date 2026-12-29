@@ -132,34 +132,56 @@ func (s *LocalStorage) GetURL(fileKey string, expire int64) (string, error) {
 	return u.String(), nil
 }
 
+// writeLocalFile 在同一目录完整写入、关闭后再替换。缺失分片、写入失败等情况
+// 只清理本次创建的临时文件，不截断已有文件，也不让续传逻辑看到残缺分片。
+func writeLocalFile(target string, write func(io.Writer) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".upload-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	writeErr := write(tmp)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Chmod(tmp.Name(), 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), target)
+}
+
 func (s *LocalStorage) Merge(fileKey string, chunkDir string, totalChunks int) (string, error) {
+	if totalChunks <= 0 {
+		return "", fmt.Errorf("invalid totalChunks: %d", totalChunks)
+	}
 	fullPath, err := utils.ResolvePath(s.FilePath, fileKey)
 	if err != nil {
 		return "", err
 	}
-
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
 		return "", err
 	}
-
-	targetFile, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	err = writeLocalFile(fullPath, func(w io.Writer) error {
+		for i := 0; i < totalChunks; i++ {
+			partPath := filepath.Join(chunkDir, fmt.Sprintf("%d.part", i))
+			partData, err := os.Open(partPath)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(w, partData)
+			partData.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	defer targetFile.Close()
-
-	for i := 0; i < totalChunks; i++ {
-		partPath := fmt.Sprintf("%s/%d.part", chunkDir, i)
-		partData, err := os.Open(partPath)
-		if err != nil {
-			return "", err
-		}
-		_, err = io.Copy(targetFile, partData)
-		partData.Close()
-		if err != nil {
-			return "", err
-		}
-	}
-
 	return s.GetURL(fileKey, 0)
 }

@@ -87,6 +87,44 @@ func (r *RedisClient) SMembers(key string) ([]string, error) {
 	return r.client.SMembers(r.ctx, key).Result()
 }
 
+func (r *RedisClient) HGet(key, field string) (string, error) {
+	v, err := r.client.HGet(r.ctx, key, field).Result()
+	if err == redis.Nil {
+		return "", nil
+	}
+	return v, err
+}
+
+func (r *RedisClient) HGetAll(key string) (map[string]string, error) {
+	return r.client.HGetAll(r.ctx, key).Result()
+}
+
+var updateHashIf = redis.NewScript(`
+local current = redis.call('HGET', KEYS[1], ARGV[1]) or ''
+if current ~= ARGV[2] then return 0 end
+if ARGV[3] == 'delete' then
+    redis.call('DEL', KEYS[1])
+else
+    for i = 4, #ARGV, 2 do
+        redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
+    end
+    redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+return 1
+`)
+
+func (r *RedisClient) UpdateHashIf(key, guard, expected string, changes map[string]string, ttl time.Duration) (bool, error) {
+	args := []any{guard, expected, ttl.Milliseconds()}
+	if changes == nil {
+		args[2] = "delete"
+	}
+	for k, v := range changes {
+		args = append(args, k, v)
+	}
+	result, err := updateHashIf.Run(r.ctx, r.client, []string{key}, args...).Int()
+	return result == 1, err
+}
+
 // SetIfGreater 原子更新：仅当新值大于当前值时写入
 func (r *RedisClient) SetIfGreater(key string, newValue string, expiration time.Duration) error {
 	const script = `

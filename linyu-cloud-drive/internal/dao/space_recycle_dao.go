@@ -85,3 +85,8 @@ func (d *spaceRecycleDao) UnscopedDeleteByIds(db *gorm.DB, ids []string) error {
 	}
 	return db.Unscoped().Where("id IN ?", ids).Delete(&driveModel.SpaceRecycle{}).Error
 }
+
+func (d *spaceRecycleDao) DeleteByFileIds(tx *gorm.DB, spaceID string, fileIDs []string) error {
+	return tx.Unscoped().Where("space_id = ? AND space_file_id IN ?", spaceID, fileIDs).
+		Delete(&driveModel.SpaceRecycle{}).Error
+}

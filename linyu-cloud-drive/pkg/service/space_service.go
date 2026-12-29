@@ -37,8 +37,11 @@ func (s *spaceService) CheckUserSpaceQuota(userId string, fileSize int64) error 
 
 // CheckSpaceQuota 校验空间容量是否足够
 func (s *spaceService) CheckSpaceQuota(space *driveModel.Space, fileSize int64) error {
+	if fileSize < 0 {
+		return errors.New("param.error")
+	}
 	// QuotaBytes 为 0 表示不限制
-	if space.QuotaBytes > 0 && space.UsedBytes+fileSize > space.QuotaBytes {
+	if space.QuotaBytes > 0 && space.UsedBytes > space.QuotaBytes-fileSize {
 		return errors.New("cloud-drive.space.quota-exceeded")
 	}
 	return nil
@@ -320,56 +323,59 @@ func (s *spaceService) DeleteUserSpaceFiles(userId string, spaceFileIds []string
 	if err != nil {
 		return err
 	}
-
 	idSet := make(map[string]struct{}, len(spaceFileIds))
 	uniqueIds := make([]string, 0, len(spaceFileIds))
 	for _, id := range spaceFileIds {
 		if id == "" {
 			return errors.New("param.error")
 		}
-		if _, ok := idSet[id]; ok {
-			continue
+		if _, ok := idSet[id]; !ok {
+			idSet[id] = struct{}{}
+			uniqueIds = append(uniqueIds, id)
 		}
-		idSet[id] = struct{}{}
-		uniqueIds = append(uniqueIds, id)
-	}
-
-	files, err := driveDao.SpaceFileDao.ListByIds(db.RDB, uniqueIds)
-	if err != nil {
-		return err
-	}
-	if len(files) != len(uniqueIds) {
-		return errors.New("param.error")
-	}
-	for _, file := range files {
-		if file.SpaceID != space.ID {
-			return errors.New("param.error")
-		}
-	}
-
-	totalSize, fileCount, err := s.CalcSpaceFilesUsedBytes(db.RDB, space.ID, files)
-	if err != nil {
-		return err
-	}
-
-	expireAt := localtime.LocalTime(time.Now().In(localtime.Location).
-		AddDate(0, 0, constant.DefaultSpaceRecycleExpireDays))
-	ids := make([]string, 0, len(files))
-	recycles := make([]*driveModel.SpaceRecycle, 0, len(files))
-	for _, file := range files {
-		ids = append(ids, file.ID)
-		recycles = append(recycles, &driveModel.SpaceRecycle{
-			ID:          utils.GenerateSfIDString(),
-			UserID:      userId,
-			SpaceID:     space.ID,
-			SpaceFileID: file.ID,
-			DeletedBy:   userId,
-			ExpireAt:    &expireAt,
-		})
 	}
 
 	return db.RDB.Transaction(func(tx *gorm.DB) error {
-		if err := driveDao.SpaceFileDao.DeleteByIds(tx, ids); err != nil {
+		if err := driveDao.SpaceDao.LockSpace(tx, space.ID); err != nil {
+			return err
+		}
+		files, err := driveDao.SpaceFileDao.ListByIds(tx, uniqueIds)
+		if err != nil {
+			return err
+		}
+		if len(files) != len(uniqueIds) {
+			return errors.New("param.error")
+		}
+		for _, file := range files {
+			if file.SpaceID != space.ID {
+				return errors.New("param.error")
+			}
+		}
+
+		totalSize, fileCount, err := s.CalcSpaceFilesUsedBytes(tx, space.ID, files)
+		if err != nil {
+			return err
+		}
+
+		expireAt := localtime.LocalTime(time.Now().In(localtime.Location).
+			AddDate(0, 0, constant.DefaultSpaceRecycleExpireDays))
+		recycles := make([]*driveModel.SpaceRecycle, 0, len(files))
+		for _, file := range filterTopLevelSpaceFiles(files) {
+			if file.IsDir {
+				if err := driveDao.SpaceFileDao.DeleteDescendants(tx, space.ID, file.Path); err != nil {
+					return err
+				}
+			}
+			recycles = append(recycles, &driveModel.SpaceRecycle{
+				ID:          utils.GenerateSfIDString(),
+				UserID:      userId,
+				SpaceID:     space.ID,
+				SpaceFileID: file.ID,
+				DeletedBy:   userId,
+				ExpireAt:    &expireAt,
+			})
+		}
+		if err := driveDao.SpaceFileDao.DeleteByIds(tx, uniqueIds); err != nil {
 			return err
 		}
 		if err := driveDao.SpaceRecycleDao.CreateBatch(tx, recycles); err != nil {
@@ -554,61 +560,56 @@ func (s *spaceService) MoveUserSpaceFiles(userId string, spaceFileIds []string, 
 	if err != nil {
 		return err
 	}
-
-	targetParent, err := SpaceFileService.VerifyDirPermission(targetParentId, space.ID, userId)
-	if err != nil {
-		return err
-	}
-
-	targetPathPrefix := ""
-	targetLevel := 0
-	resolvedParentId := "root"
-	if targetParent != nil {
-		targetPathPrefix = targetParent.Path
-		targetLevel = targetParent.Level
-		resolvedParentId = targetParent.ID
-	}
-
 	idSet := make(map[string]struct{}, len(spaceFileIds))
 	uniqueIds := make([]string, 0, len(spaceFileIds))
 	for _, id := range spaceFileIds {
 		if id == "" {
 			return errors.New("param.error")
 		}
-		if _, ok := idSet[id]; ok {
-			continue
-		}
-		idSet[id] = struct{}{}
-		uniqueIds = append(uniqueIds, id)
-	}
-
-	files, err := driveDao.SpaceFileDao.ListByIds(db.RDB, uniqueIds)
-	if err != nil {
-		return err
-	}
-	if len(files) != len(uniqueIds) {
-		return errors.New("param.error")
-	}
-	for _, file := range files {
-		if file.SpaceID != space.ID {
-			return errors.New("param.error")
-		}
-		// 不能移动到自身
-		if file.ID == resolvedParentId {
-			return errors.New("param.error")
-		}
-		// 不能把目录移动到自己的子孙目录下
-		if file.IsDir && targetPathPrefix != "" &&
-			(targetPathPrefix == file.Path || strings.HasPrefix(targetPathPrefix, file.Path+"/")) {
-			return errors.New("param.error")
+		if _, ok := idSet[id]; !ok {
+			idSet[id] = struct{}{}
+			uniqueIds = append(uniqueIds, id)
 		}
 	}
-
-	// 只移动顶层项，避免父子同时选中时重复处理
-	topFiles := filterTopLevelSpaceFiles(files)
 
 	return db.RDB.Transaction(func(tx *gorm.DB) error {
-		for _, file := range topFiles {
+		// 和删除、还原共用空间锁，避免父目录已被移除后仅改写子项路径。
+		if err := driveDao.SpaceDao.LockSpace(tx, space.ID); err != nil {
+			return err
+		}
+		targetParent, err := verifyDir(tx, targetParentId, space.ID)
+		if err != nil {
+			return err
+		}
+		targetPathPrefix := ""
+		targetLevel := 0
+		resolvedParentId := "root"
+		if targetParent != nil {
+			targetPathPrefix = targetParent.Path
+			targetLevel = targetParent.Level
+			resolvedParentId = targetParent.ID
+		}
+
+		files, err := driveDao.SpaceFileDao.ListByIds(tx, uniqueIds)
+		if err != nil {
+			return err
+		}
+		if len(files) != len(uniqueIds) {
+			return errors.New("param.error")
+		}
+		for _, file := range files {
+			if file.SpaceID != space.ID || file.ID == resolvedParentId {
+				return errors.New("param.error")
+			}
+			// 不能把目录移动到自己的子孙目录下
+			if file.IsDir && targetPathPrefix != "" &&
+				(targetPathPrefix == file.Path || strings.HasPrefix(targetPathPrefix, file.Path+"/")) {
+				return errors.New("param.error")
+			}
+		}
+
+		// 只移动顶层项，避免父子同时选中时重复处理
+		for _, file := range filterTopLevelSpaceFiles(files) {
 			if file.ParentID == resolvedParentId {
 				continue
 			}
@@ -622,7 +623,7 @@ func (s *spaceService) MoveUserSpaceFiles(userId string, spaceFileIds []string, 
 			}
 			if file.IsDir {
 				levelDelta := newLevel - oldLevel
-				if err := driveDao.SpaceFileDao.UpdateDescendantsPathAndLevel(tx, space.ID, oldPath, newPath, levelDelta); err != nil {
+				if err := driveDao.SpaceFileDao.UpdateDescendantsPathAndLevel(tx.Unscoped(), space.ID, oldPath, newPath, levelDelta); err != nil {
 					return err
 				}
 			}

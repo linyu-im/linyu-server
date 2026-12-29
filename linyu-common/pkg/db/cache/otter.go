@@ -179,6 +179,37 @@ func (o *OtterClient) SMembers(key string) ([]string, error) {
 	return keys, nil
 }
 
+func (o *OtterClient) HGet(key, field string) (string, error) {
+	values, err := o.HGetAll(key)
+	return values[field], err
+}
+
+func (o *OtterClient) HGetAll(key string) (map[string]string, error) {
+	values := make(map[string]string)
+	if raw, ok := o.cache.Get(key); ok {
+		if err := json.Unmarshal([]byte(raw), &values); err != nil {
+			return nil, err
+		}
+	}
+	return values, nil
+}
+
+func (o *OtterClient) UpdateHashIf(key, guard, expected string, changes map[string]string, ttl time.Duration) (bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	values, err := o.HGetAll(key)
+	if err != nil || values[guard] != expected {
+		return false, err
+	}
+	if changes == nil {
+		return true, o.Del(key)
+	}
+	for k, v := range changes {
+		values[k] = v
+	}
+	return true, o.SetObject(key, values, ttl)
+}
+
 // SetIfGreater 进程内加锁后比较再写入（Otter 本身非跨进程共享）
 func (o *OtterClient) SetIfGreater(key string, newValue string, expiration time.Duration) error {
 	o.mu.Lock()
