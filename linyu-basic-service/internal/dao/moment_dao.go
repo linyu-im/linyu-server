@@ -2,10 +2,10 @@ package dao
 
 import (
 	"fmt"
-	"time"
 
 	basicModel "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/model"
 	commondb "github.com/linyu-im/linyu-server/linyu-common/pkg/db"
+	"github.com/linyu-im/linyu-server/linyu-common/pkg/localtime"
 	"gorm.io/gorm"
 )
 
@@ -47,11 +47,12 @@ func (d momentDao) BuildMomentQuery(db *gorm.DB, userId string, viewUserId strin
 	}
 
 	dateSub := commondb.DateSubDaysExpr(db, "ms.expire_days")
+	// 与 created_at 的存储格式一致，避免 SQLite 对带偏移量的时间再次转 UTC。
+	now := localtime.Now()
 
 	// 查看指定好友
 	if viewUserId != "" {
 		// 过期规则：NULL/0=永久；>0=最近 N 天；-1=对他人不可见
-		now := time.Now()
 		tx = tx.Where(fmt.Sprintf(`(
 				ms.expire_days IS NULL
 				OR ms.expire_days = 0
@@ -66,7 +67,6 @@ func (d momentDao) BuildMomentQuery(db *gorm.DB, userId string, viewUserId strin
 	}
 
 	// 查看全部：自己的 + 好友的（自己的不受可见性和过期限制）
-	now := time.Now()
 	tx = tx.Where(fmt.Sprintf(`(
 		t_moment.user_id = ?
 		OR (
