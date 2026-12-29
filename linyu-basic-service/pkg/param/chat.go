@@ -20,7 +20,8 @@ type ChatDeleteParam struct {
 }
 
 type ChatMarkReadParam struct {
-	ChatId string `json:"chatId" binding:"required"`
+	ChatId     string `json:"chatId" binding:"required"`
+	LastReadId string `json:"lastReadId"`
 }
 
 type ChatSetActiveSessionParam struct {

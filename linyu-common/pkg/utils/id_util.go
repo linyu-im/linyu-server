@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"hash/fnv"
 	"os"
 	"regexp"
 	"strconv"
@@ -40,15 +41,29 @@ func autoDeriveNodeID() int64 {
 	if err != nil {
 		return 1
 	}
+	return nodeIDFromHostname(hostname)
+}
+
+func nodeIDFromHostname(hostname string) int64 {
+	limit := int64(1) << snowflake.NodeBits
 	re := regexp.MustCompile(`(\d+)$`)
 	match := re.FindStringSubmatch(hostname)
 	if len(match) > 1 {
 		id, err := strconv.ParseInt(match[1], 10, 64)
-		if err == nil {
+		if err != nil {
+			// 超出 int64 的尾数原本就按主机名处理，沿用已有节点号。
+			return int64(sumString(hostname)) % limit
+		}
+		if id < limit {
 			return id
 		}
+		// 容器随机主机名的尾数可能超过节点位宽。使用完整名称分散映射，
+		// 多实例需要唯一编号时仍由部署显式配置 node-id。
+		hash := fnv.New64a()
+		_, _ = hash.Write([]byte(hostname))
+		return int64(hash.Sum64() % uint64(limit))
 	}
-	return int64(sumString(hostname) % 1024)
+	return int64(sumString(hostname)) % limit
 }
 
 func sumString(s string) int {

@@ -1,15 +1,21 @@
 package service
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
+	"time"
 
+	"github.com/go-sql-driver/mysql"
 	basicDao "github.com/linyu-im/linyu-server/linyu-basic-service/internal/dao"
 	basicModel "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/model"
 	basicParam "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/param"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/constant"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/db"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/utils"
+	"gorm.io/gorm"
 )
 
 var ChatService = newChatService()
@@ -20,76 +26,91 @@ func newChatService() *chatService {
 
 type chatService struct{}
 
+// SQLite 只允许一个写事务。只串行本服务的聊天写入，保留读连接池及其他业务的配置。
+var sqliteChatWriter sync.Mutex
+
+// fn 仅做数据库操作。只有 MySQL 明确回滚整个事务的 1213 允许重试。
+func chatWrite(fn func(*gorm.DB) error) error {
+	switch db.RDB.Dialector.Name() {
+	case "sqlite":
+		sqliteChatWriter.Lock()
+		defer sqliteChatWriter.Unlock()
+	case "mysql":
+		// 发送按消息、会话顺序加锁。已读的 COUNT 子查询使用一致性读，
+		// 避免先锁会话再等待在途消息的共享锁，形成反向锁等待。
+		opts := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+		const maxAttempts = 3
+		for attempt := 1; ; attempt++ {
+			err := db.RDB.Transaction(fn, opts)
+			if err == nil || attempt == maxAttempts || !isMySQLDeadlock(err) {
+				return err
+			}
+			time.Sleep(time.Duration(attempt) * 5 * time.Millisecond)
+		}
+	}
+	return db.RDB.Transaction(fn)
+}
+
+func isMySQLDeadlock(err error) bool {
+	var driverErr *mysql.MySQLError
+	return errors.As(err, &driverErr) && driverErr.Number == 1213
+}
+
 func (s *chatService) ChatList(userId string) ([]*basicModel.Chat, error) {
 	list, err := basicDao.ChatDao.ContactsChatList(db.RDB, userId)
 	return list, err
 }
 
-func (s *chatService) SaveOrUpdateUserIncUnreadNum(userId string, message *basicModel.Message) ([]string, error) {
-	toId := utils.GetPeerIdFromUserSession(message.SessionID, userId)
-	if toId == "" {
+var errInvalidGroupMember = errors.New("param.error")
+
+// 在事务开始前读取在线状态，避免将缓存往返时间计入数据库持锁时间。
+func (s *chatService) messageRecipients(userId string, message *basicModel.Message, writer *sessionWriter) ([]basicDao.ChatRecipient, error) {
+	var recipients []basicDao.ChatRecipient
+	switch message.SceneType {
+	case constant.SceneType.User:
+		peerID := utils.GetPeerIdFromUserSession(message.SessionID, userId)
+		if peerID == "" {
+			return nil, errors.New("param.error")
+		}
+		recipients = append(recipients, basicDao.ChatRecipient{UserID: userId, PeerID: peerID})
+		if userId != peerID {
+			recipients = append(recipients, basicDao.ChatRecipient{UserID: peerID, PeerID: userId, Incoming: 1, Active: s.legacyAutoRead(peerID, message.SessionID)})
+		}
+	case constant.SceneType.Group:
+		groupID := utils.GetGroupIdFromSessionID(message.SessionID)
+		if groupID == "" {
+			return nil, errInvalidGroupMember
+		}
+		members, chatIDs, err := writer.deliveryMembers(groupID, message.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		// 发件人鉴权与收件人列表使用同一次查询，不缓存成员权限。
+		if !slices.Contains(members, userId) {
+			return nil, errInvalidGroupMember
+		}
+		seen := make(map[string]bool, len(members))
+		for _, id := range members {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			target := basicDao.ChatRecipient{UserID: id, PeerID: groupID, ChatID: chatIDs[id]}
+			if id != userId {
+				target.Incoming = 1
+				target.Active = s.legacyAutoRead(id, message.SessionID)
+			}
+			recipients = append(recipients, target)
+		}
+	default:
 		return nil, errors.New("param.error")
 	}
-	//更新自己的会话
-	err := ChatService.SaveOrUpdate(userId, toId, message)
-	if err != nil {
-		return nil, err
-	}
-	if userId == toId {
-		return []string{userId}, nil
-	}
-	err = ChatService.SaveOrUpdateIncUnreadNum(toId, userId, message)
-	if err != nil {
-		return nil, err
-	}
-	return []string{userId, toId}, nil
+	return recipients, nil
 }
 
-func (s *chatService) SaveOrUpdateGroupIncUnreadNum(userId string, message *basicModel.Message) ([]string, error) {
-	groupId := utils.GetGroupIdFromSessionID(message.SessionID)
-	if groupId == "" {
-		groupId = message.ToID
-	}
-	memberIds := GroupService.GetMemberUserIdsByGroupId(groupId)
-	for _, id := range memberIds {
-		if id != userId {
-			_ = ChatService.SaveOrUpdateIncUnreadNum(id, groupId, message)
-		}
-	}
-	err := ChatService.SaveOrUpdate(userId, groupId, message)
-	if err != nil {
-		return nil, err
-	}
-	return memberIds, nil
-}
-
-func (s *chatService) SaveOrUpdateIncUnreadNum(userId, peerId string, message *basicModel.Message) error {
-	chat, err := basicDao.ChatDao.GetChatByUserAndPeer(db.RDB, userId, peerId)
-	if err != nil {
-		return err
-	}
-	if chat == nil {
-		return basicDao.ChatDao.Create(db.RDB, &basicModel.Chat{
-			ID:             utils.GenerateSfIDString(),
-			UserID:         userId,
-			PeerID:         peerId,
-			SessionID:      message.SessionID,
-			LastMsgContent: message,
-			SceneType:      message.SceneType,
-			UnreadNum:      1,
-		})
-	}
-	chat.LastMsgContent = message
-	isActiveSession := s.isUserActiveSession(userId, message.SessionID)
-	if isActiveSession {
-		chat.UnreadNum = 0
-	} else {
-		chat.UnreadNum++
-	}
-	return basicDao.ChatDao.Update(db.RDB, chat)
-}
-
-func (s *chatService) isUserActiveSession(userId string, sessionId string) bool {
+// 桌面端按窗口已展示的消息 ID 确认已读。断网、切换会话时，缓存的
+// 活跃标记可能已过时，不能据此清除未读。其他端沿用原有协议。
+func (s *chatService) legacyAutoRead(userId string, sessionId string) bool {
 	if sessionId == "" {
 		return false
 	}
@@ -99,6 +120,9 @@ func (s *chatService) isUserActiveSession(userId string, sessionId string) bool 
 		return false
 	}
 	for _, device := range devices {
+		if device == constant.Device.Desktop {
+			continue
+		}
 		var activeSessionIds []string
 		err := db.CacheDB.GetObject(
 			fmt.Sprintf(constant.RedisKey.UserActiveSession, userId, device),
@@ -117,22 +141,9 @@ func (s *chatService) isUserActiveSession(userId string, sessionId string) bool 
 }
 
 func (s *chatService) SaveOrUpdate(userId, peerId string, message *basicModel.Message) error {
-	chat, err := basicDao.ChatDao.GetChatByUserAndPeer(db.RDB, userId, peerId)
-	if err != nil {
-		return err
-	}
-	if chat == nil {
-		return basicDao.ChatDao.Create(db.RDB, &basicModel.Chat{
-			ID:             utils.GenerateSfIDString(),
-			UserID:         userId,
-			PeerID:         peerId,
-			SessionID:      message.SessionID,
-			LastMsgContent: message,
-			SceneType:      message.SceneType,
-		})
-	}
-	chat.LastMsgContent = message
-	return basicDao.ChatDao.Update(db.RDB, chat)
+	return chatWrite(func(tx *gorm.DB) error {
+		return basicDao.ChatDao.ApplyMessage(tx, message, []basicDao.ChatRecipient{{UserID: userId, PeerID: peerId}})
+	})
 }
 
 func (s *chatService) ChatCreate(userId string, param *basicParam.ChatCreateParam) (*basicModel.Chat, error) {
@@ -171,7 +182,22 @@ func (s *chatService) ChatDelete(userId string, param *basicParam.ChatDeletePara
 }
 
 func (s *chatService) MarkRead(userId string, param *basicParam.ChatMarkReadParam) error {
-	return basicDao.ChatDao.ClearUnreadByIdAndUserId(db.RDB, userId, param.ChatId)
+	if db.RDB.Dialector.Name() == "mysql" {
+		// 并发新消息或其他端已读会使快照失效。重查一次，持续竞争时
+		// 回到原来的读已提交事务，不能跳过本次已读或覆盖更新的未读。
+		for range 2 {
+			done, err := basicDao.ChatDao.TryMarkRead(db.RDB, userId, param.ChatId, param.LastReadId)
+			if isMySQLDeadlock(err) {
+				break
+			}
+			if done || err != nil {
+				return err
+			}
+		}
+	}
+	return chatWrite(func(tx *gorm.DB) error {
+		return basicDao.ChatDao.ClearUnreadByIdAndUserId(tx, userId, param.ChatId, param.LastReadId)
+	})
 }
 
 func (s *chatService) SetActiveSession(userId string, device string, activeSessionIds []string) error {

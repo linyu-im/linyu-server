@@ -47,6 +47,42 @@ func (d *groupMemberDao) GetMembersByGroupId(db *gorm.DB, groupId string) ([]*ba
 	return members, nil
 }
 
+// 成员权限始终来自成员表。MySQL 用同一次往返预取会话主键，不在写事务里提前锁整群。
+func (d *groupMemberDao) DeliveryMembers(db *gorm.DB, groupID, sessionID string) ([]string, map[string]string, error) {
+	if db.Dialector.Name() != "mysql" {
+		ids, err := d.GetMemberUserIdsByGroupId(db, groupID)
+		return ids, nil, err
+	}
+	return d.deliveryRows(db, groupID, sessionID)
+}
+
+func (d *groupMemberDao) deliveryRows(db *gorm.DB, groupID, sessionID string) ([]string, map[string]string, error) {
+	var rows []struct {
+		UserID string
+		ChatID *string
+	}
+	// 让成员查询回调作用于实际执行的语句，查询失败时保留原错误并停止发送。
+	const query = `SELECT user_id, NULL AS chat_id FROM t_group_member WHERE group_id = ? AND deleted_at IS NULL
+		UNION ALL SELECT user_id, id AS chat_id FROM t_chat WHERE session_id = ? AND deleted_at IS NULL`
+	if err := db.Model(&basicModel.GroupMember{}).Raw(query, groupID, sessionID).Find(&rows).Error; err != nil {
+		return nil, nil, err
+	}
+	ids := make([]string, 0, len(rows)/2)
+	hints := make(map[string]string, len(rows)/2)
+	for _, row := range rows {
+		if row.ChatID == nil {
+			ids = append(ids, row.UserID)
+			continue
+		}
+		if _, duplicate := hints[row.UserID]; duplicate {
+			hints[row.UserID] = ""
+		} else {
+			hints[row.UserID] = *row.ChatID
+		}
+	}
+	return ids, hints, nil
+}
+
 func (d *groupMemberDao) GetMemberUserIdsByGroupId(db *gorm.DB, groupId string) ([]string, error) {
 	var userIds []string
 	err := db.Model(&basicModel.GroupMember{}).

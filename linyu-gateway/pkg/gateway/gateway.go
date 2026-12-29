@@ -9,14 +9,19 @@ import (
 	_ "github.com/linyu-im/linyu-server/linyu-application/pkg/api"
 	_ "github.com/linyu-im/linyu-server/linyu-auth/pkg/api"
 	_ "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/api"
+	basicService "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/service"
 	_ "github.com/linyu-im/linyu-server/linyu-cloud-drive/pkg/api"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/config"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/route"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/utils"
 	"github.com/linyu-im/linyu-server/linyu-gateway/pkg/middleware"
-	_ "github.com/linyu-im/linyu-server/linyu-im/pkg/api"
+	imAPI "github.com/linyu-im/linyu-server/linyu-im/pkg/api"
 	_ "github.com/linyu-im/linyu-server/linyu-voip-chat/pkg/api"
 )
+
+func init() {
+	basicService.MessageService.TryHistoryReply = imAPI.TryHistoryReply
+}
 
 func Run() {
 	engine := gin.New()

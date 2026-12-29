@@ -138,7 +138,6 @@ func sendRobotAnswerMessage(currentUserId, sessionId string, param *aiParam.Robo
 		return nil, err
 	}
 	message := &basicModel.Message{
-		ID:             utils.GenerateSfIDString(),
 		SessionID:      sessionId,
 		FromID:         param.RobotId,
 		ToID:           currentUserId,

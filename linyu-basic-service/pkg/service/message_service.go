@@ -2,6 +2,8 @@ package service
 
 import (
 	"fmt"
+	"log/slog"
+	"time"
 
 	basicDao "github.com/linyu-im/linyu-server/linyu-basic-service/internal/dao"
 	basicModel "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/model"
@@ -13,6 +15,7 @@ import (
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/localtime"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/response"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/utils"
+	"gorm.io/gorm"
 )
 
 var MessageService = newMessageService()
@@ -21,22 +24,97 @@ func newMessageService() *messageService {
 	return &messageService{}
 }
 
-type messageService struct{}
+type messageService struct {
+	// 由同进程网关启动时绑定。分离部署时继续只用 HTTP。
+	TryHistoryReply func(userID, key string, page any)
+}
+
+func saveDelivery(tx *gorm.DB, item *delivery, candidate *basicModel.Message, previewTime *time.Duration) (*basicModel.Message, error) {
+	message := item.message
+	*candidate = *message
+	if message.ClientMsgId != "" && message.ID == "" && tx.Dialector.Name() == "mysql" {
+		matches, head, err := basicDao.MessageDao.DeliveryState(tx, message.SessionID, [][]any{{message.FromID, message.ClientMsgId}})
+		if err != nil {
+			return nil, err
+		}
+		if len(matches) > 0 {
+			return matches[0], nil
+		}
+		candidate.ID, err = basicDao.MessageDao.NextIDAfter(head)
+		if err != nil {
+			return nil, err
+		}
+	} else if message.ClientMsgId != "" {
+		previous, err := basicDao.MessageDao.FindByClientID(tx, message)
+		if err != nil || previous != nil {
+			return previous, err
+		}
+	}
+	// 每次重试都重新取号和回填时间。批内查重也能看到此前插入的消息。
+	if candidate.ID == "" {
+		id, err := basicDao.MessageDao.NextID(tx, message.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		candidate.ID = id
+	}
+	if err := basicDao.MessageDao.Create(tx, candidate); err != nil {
+		return nil, err
+	}
+	return nil, applyPreviews(tx, candidate, item.recipients, previewTime)
+}
+
+// 本地总线已异步分发。外部总线可能阻塞，限制并行数，故障时由客户端增量补拉兜底。
+var pendingPublishes = make(chan struct{}, 128)
+
+func publishDelivery(bus eventbus.EventBus, data event.WsDataEvent) {
+	if local, ok := bus.(*eventbus.LocalEventBus); ok {
+		// LocalEventBus.Publish 仅派发本地回调，不执行网络 I/O。
+		_ = local.Publish(data)
+		return
+	}
+	select {
+	case pendingPublishes <- struct{}{}:
+	default:
+		slog.Warn("推送繁忙，已保存的消息等待客户端补拉", "messageId", data.Data.SeqId)
+		return
+	}
+	go func() {
+		defer func() { <-pendingPublishes }()
+		// 沿用相同的消息序号，客户端可以去重。不要重放数据库事务。
+		for attempt, delay := range [...]time.Duration{0, 100 * time.Millisecond, 500 * time.Millisecond} {
+			time.Sleep(delay)
+			if err := bus.Publish(data); err != nil {
+				slog.Warn("消息已保存，推送失败", "messageId", data.Data.SeqId, "attempt", attempt+1, "error", err)
+				continue
+			}
+			return
+		}
+	}()
+}
 
 func (s messageService) SendMessageToSession(currentUserId string, message *basicModel.Message) (*basicModel.Message, error) {
-	var toUserIds []string
-	switch message.SceneType {
-	case constant.SceneType.User:
-		toUserIds, _ = ChatService.SaveOrUpdateUserIncUnreadNum(currentUserId, message)
-	case constant.SceneType.Group:
-		toUserIds, _ = ChatService.SaveOrUpdateGroupIncUnreadNum(currentUserId, message)
-	}
-	err := basicDao.MessageDao.Create(db.RDB, message)
+	q := acquireWriter(message.SessionID)
+	defer q.release(message.SessionID)
+	return q.sendToSession(currentUserId, message)
+}
+
+func (q *sendPermit) sendToSession(currentUserId string, message *basicModel.Message) (*basicModel.Message, error) {
+	recipients, err := ChatService.messageRecipients(currentUserId, message, q.sessionWriter)
 	if err != nil {
 		return nil, err
 	}
-	//发送消息
-	_ = eventbus.GlobalBus.Publish(event.WsDataEvent{
+	return q.submit(&delivery{userID: currentUserId, message: message, recipients: recipients})
+}
+
+func (item *delivery) publish() {
+	currentUserId, message, recipients := item.userID, item.message, item.recipients
+	// 提交后才发布，确保收到推送时消息和会话均已可见。
+	toUserIds := make([]string, 0, len(recipients))
+	for _, recipient := range recipients {
+		toUserIds = append(toUserIds, recipient.UserID)
+	}
+	publishDelivery(eventbus.GlobalBus, event.WsDataEvent{
 		FromUserId: currentUserId,
 		ToUserIds:  toUserIds,
 		Data: &event.WsData{
@@ -45,7 +123,6 @@ func (s messageService) SendMessageToSession(currentUserId string, message *basi
 			Content: message,
 		},
 	})
-	return message, nil
 }
 
 func (s messageService) SendMessage(userId string, param *basicParam.SendMessageToUserParam) (*basicModel.Message, error) {
@@ -53,10 +130,18 @@ func (s messageService) SendMessage(userId string, param *basicParam.SendMessage
 	if err != nil {
 		return nil, err
 	}
-	sceneType, toId, err := s.VerifySessionSceneType(userId, param.SessionId)
+	q := acquireWriter(param.SessionId)
+	defer q.release(param.SessionId)
+	sceneType := utils.GetSessionSceneType(param.SessionId)
+	var toId string
+	if sceneType == constant.SceneType.Group {
+		toId = utils.GetGroupIdFromSessionID(param.SessionId)
+	} else {
+		sceneType, toId, err = s.VerifySessionSceneType(userId, param.SessionId)
+	}
 	message := &basicModel.Message{
-		ID:             utils.GenerateSfIDString(),
 		SessionID:      param.SessionId,
+		ClientMsgId:    param.ClientMsgId,
 		FromID:         userId,
 		ToID:           toId,
 		SceneType:      sceneType,
@@ -67,15 +152,20 @@ func (s messageService) SendMessage(userId string, param *basicParam.SendMessage
 		IsShowTime:     param.IsShowTime,
 		QuoteMsgId:     param.QuoteMsgId,
 	}
-	if err != nil {
-		message.CreatedAt = localtime.Now()
-		message.Status = "failed"
-		message.FailReason = err.Error()
-		_ = ChatService.SaveOrUpdate(userId, message.ToID, message)
-		return message, nil
+	if err == nil {
+		result, sendErr := q.sendToSession(userId, message)
+		if sendErr != errInvalidGroupMember {
+			return result, sendErr
+		}
+		err = sendErr
 	}
-	//分发消息
-	return s.SendMessageToSession(userId, message)
+	// 仅会话校验未通过才生成原有的失败预览，数据库错误直接返回。
+	message.ID = utils.GenerateSfIDString()
+	message.CreatedAt = localtime.Now()
+	message.Status = "failed"
+	message.FailReason = err.Error()
+	_ = ChatService.SaveOrUpdate(userId, message.ToID, message)
+	return message, nil
 }
 
 func (s messageService) GetMessageBySessionId(sessionId string, num int) []*basicModel.Message {
@@ -116,9 +206,30 @@ func (s messageService) MessageList(userId string, param *basicParam.MessageList
 	if err != nil {
 		return nil, err
 	}
-	messages, err := basicDao.MessageDao.ListMessagesBySessionIDSinceMsgID(db.RDB, param.SessionId, param.SinceMsgId)
+	// 回执丢失时只核对本人该次发送，不重放请求，也不推进普通历史游标。
+	if param.ClientMsgId != "" {
+		confirmed, err := basicDao.MessageDao.FindByClientID(db.RDB, &basicModel.Message{
+			SessionID: param.SessionId, FromID: userId, ClientMsgId: param.ClientMsgId,
+		})
+		if err != nil {
+			return nil, err
+		}
+		// 只复制成功的查证结果。空数组表示本次确实查无记录，鉴权或查询错误不能当作未命中。
+		matches := []*basicModel.Message{}
+		if confirmed != nil {
+			matches = append(matches, confirmed)
+		}
+		if s.TryHistoryReply != nil && param.RecoveryKey != "" {
+			s.TryHistoryReply(userId, param.RecoveryKey, matches)
+		}
+		return matches, nil
+	}
+	messages, err := basicDao.MessageDao.ListMessagesBySessionIDSinceMsgID(db.RDB, param.SessionId, param.SinceMsgId, param.Limit)
 	if err != nil {
 		return nil, err
+	}
+	if s.TryHistoryReply != nil && param.RecoveryKey != "" && param.Limit > 0 && param.Limit <= 400 && len(messages) > 0 {
+		s.TryHistoryReply(userId, param.RecoveryKey, messages)
 	}
 	return messages, nil
 }
@@ -164,7 +275,6 @@ func (s messageService) ForwardMessage(currentUserId string, param *basicParam.F
 	}
 	for _, peerInfo := range param.ToPeerInfo {
 		message := &basicModel.Message{
-			ID:             utils.GenerateSfIDString(),
 			FromID:         currentUserId,
 			ToID:           peerInfo.PeerId,
 			Content:        param.Message.Content,
@@ -177,7 +287,9 @@ func (s messageService) ForwardMessage(currentUserId string, param *basicParam.F
 		if message.SessionID == "" {
 			return fmt.Errorf("param.error")
 		}
-		_, _ = s.SendMessageToSession(currentUserId, message)
+		if _, err := s.SendMessageToSession(currentUserId, message); err != nil {
+			return err
+		}
 	}
 	return nil
 }

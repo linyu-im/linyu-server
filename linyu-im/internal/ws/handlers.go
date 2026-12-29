@@ -5,6 +5,6 @@ func HeartbeatHandler(client *Client, req *Request) (interface{}, error) {
 }
 
 func AckHandler(client *Client, req *Request) (interface{}, error) {
-	Manager.DeleteRetryMessage(req.Device, req.SeqId)
+	Manager.RetryMessages.Delete(retryKey{UserId: client.UserId, Device: client.Device, SeqId: req.SeqId})
 	return "success", nil
 }

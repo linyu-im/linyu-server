@@ -7,12 +7,13 @@ import (
 )
 
 type SendMessageToUserParam struct {
-	SessionId  string          `json:"sessionId" binding:"required"`
-	MsgType    string          `json:"msgType" binding:"required"`
-	Content    json.RawMessage `json:"content" binding:"required"`
-	IsShowTime bool            `json:"isShowTime"`
-	QuoteMsgId string          `json:"quoteMsgId"`
-	Mentions   []struct {
+	SessionId   string          `json:"sessionId" binding:"required"`
+	ClientMsgId string          `json:"clientMsgId" binding:"omitempty,max=128"`
+	MsgType     string          `json:"msgType" binding:"required"`
+	Content     json.RawMessage `json:"content" binding:"required"`
+	IsShowTime  bool            `json:"isShowTime"`
+	QuoteMsgId  string          `json:"quoteMsgId"`
+	Mentions    []struct {
 		Id          string `json:"id"`
 		MentionType string `json:"mentionType"`
 	} `json:"mentions"`
@@ -35,8 +36,11 @@ type MessagePageParam struct {
 }
 
 type MessageListParam struct {
-	SessionId  string `json:"sessionId" binding:"required"`
-	SinceMsgId string `json:"sinceMsgId"`
+	RecoveryKey string `json:"recoveryKey,omitempty" binding:"omitempty,max=128"`
+	SessionId   string `json:"sessionId" binding:"required"`
+	ClientMsgId string `json:"clientMsgId" binding:"omitempty,max=128"`
+	SinceMsgId  string `json:"sinceMsgId"`
+	Limit       int    `json:"limit" binding:"omitempty,min=1,max=1000"`
 }
 
 type UploadMsgFileInfoParam struct {

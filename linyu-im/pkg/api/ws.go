@@ -22,15 +22,25 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+func TryHistoryReply(userID, key string, page any) {
+	ws.Manager.TryHistoryReply(userID, key, page)
+}
+
 func WsGinApiHandler(c *gin.Context) {
 	userId := c.GetString("userId")
-	device := c.GetHeader("device")
+	// 与登录校验和活跃会话保持同一设备标识，包括网关从 User-Agent 推断的设备。
+	device := c.GetString("device")
+	if device == "" {
+		device = c.GetHeader("device")
+	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
-	client := ws.NewClient(conn, userId, device)
-	ws.Manager.Join(userId, client)
+	client := ws.NewRequestClient(conn, userId, device, c.Request)
+	if !ws.Manager.Join(userId, client) {
+		return
+	}
 	go client.Read()
 	go client.Write()
 }

@@ -2,6 +2,7 @@ package ws
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,7 +32,7 @@ func GetHandlers(key string) (value RouteHandler, ok bool) {
 func ProcessData(client *Client, req *Request) {
 	//更新心跳
 	currentTime := uint64(time.Now().Unix())
-	client.HeartbeatTime = currentTime
+	atomic.StoreUint64(&client.HeartbeatTime, currentTime)
 	if routeHandler, ok := GetHandlers(req.Route); ok {
 		data, err := routeHandler(client, req)
 		if err != nil {

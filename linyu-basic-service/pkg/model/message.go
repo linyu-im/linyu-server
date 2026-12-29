@@ -13,13 +13,23 @@ import (
 
 func init() {
 	db.AddMigrateTable(&Message{})
+	db.AddMigrateTable(&MessageSessionLock{})
 }
+
+// MessageSessionLock 为同一会话提供固定的事务锁行，首条消息也可以直接按主键加锁。
+type MessageSessionLock struct {
+	SessionID string `gorm:"size:256;primaryKey;autoIncrement:false;comment:会话id"`
+}
+
+func (MessageSessionLock) TableName() string { return "t_message_session_lock" }
+
+func (MessageSessionLock) TableComment() string { return "消息会话写入锁" }
 
 // Message 消息表
 type Message struct {
-	ID             string              `gorm:"size:64;primaryKey;autoIncrement:false;comment:消息id" json:"id"`
-	SessionID      string              `gorm:"size:256;index;not null;comment:会话id" json:"sessionId"`
-	FromID         string              `gorm:"size:64;index;not null;comment:消息发送方id" json:"fromId"`
+	ID             string              `gorm:"size:64;primaryKey;autoIncrement:false;index:idx_message_session_id_cursor,priority:2;comment:消息id" json:"id"`
+	SessionID      string              `gorm:"size:256;index;index:idx_message_session_id_cursor,priority:1;uniqueIndex:idx_message_client,priority:1;not null;comment:会话id" json:"sessionId"`
+	FromID         string              `gorm:"size:64;index;uniqueIndex:idx_message_client,priority:2;not null;comment:消息发送方id" json:"fromId"`
 	ToID           string              `gorm:"size:64;index;not null;comment:消息接受方id" json:"toId"`
 	MsgType        string              `gorm:"size:64;comment:消息类型" json:"msgType"`
 	FromType       string              `gorm:"size:64;comment:发送方类型" json:"fromType"`
@@ -29,7 +39,7 @@ type Message struct {
 	Status         string              `gorm:"size:64;comment:消息状态" json:"status"`
 	SceneType      string              `gorm:"size:64;not null;comment:会话场景" json:"sceneType"`
 	QuoteMsgId     string              `gorm:"size:64;comment:引用消息的id" json:"quoteMsgId"`
-	ClientMsgId    string              `gorm:"-" json:"clientMsgId"`
+	ClientMsgId    string              `gorm:"size:128;default:null;uniqueIndex:idx_message_client,priority:3;comment:客户端消息id" json:"clientMsgId"`
 	FailReason     string              `gorm:"-" json:"failReason"`
 	CreatedAt      localtime.LocalTime `gorm:"type:timestamp(3);not null;autoCreateTime;comment:创建时间" json:"createdAt"`
 	UpdatedAt      localtime.LocalTime `gorm:"type:timestamp(3);not null;autoUpdateTime;comment:更新时间" json:"updatedAt"`

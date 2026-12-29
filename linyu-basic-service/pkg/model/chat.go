@@ -16,6 +16,7 @@ type Chat struct {
 	PeerID         string              `gorm:"size:64;index;not null;comment:会话对方id" json:"peerId"`
 	SessionID      string              `gorm:"size:256;index;not null;comment:会话id" json:"sessionId"`
 	UnreadNum      int                 `gorm:"type:int;default:0;comment:未读消息数量" json:"unreadNum"`
+	LastMsgID      string              `gorm:"size:64;comment:最后消息ID" json:"-"`
 	LastMsgContent any                 `gorm:"type:text;serializer:json;comment:最后消息内容" json:"lastMsgContent"`
 	SceneType      string              `gorm:"size:64;comment:场景类型" json:"sceneType"`
 	Status         string              `gorm:"size:64;comment:状态" json:"status"`
