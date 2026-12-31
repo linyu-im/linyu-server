@@ -1,6 +1,14 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	basicService "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/service"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/config"
@@ -20,10 +28,33 @@ func init() {
 	route.Register("POST", "/voip/v1/livekit/room/users", LivekitGroupRoomUsersHandler)
 }
 
+// Issue time-limited coturn REST credentials. The shared secret never leaves the server.
+func turnConfig(user, addresses, secret string, now time.Time) []voipResult.ICEServer {
+	if user == "" || secret == "" {
+		return nil
+	}
+	var urls []string
+	for _, entry := range strings.Split(addresses, ",") {
+		address := strings.TrimSpace(entry)
+		if (strings.HasPrefix(address, "turn:") || strings.HasPrefix(address, "turns:")) && !strings.Contains(strings.ToLower(address), "google") {
+			urls = append(urls, address)
+		}
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	username := fmt.Sprintf("%d:%s", now.Add(2*time.Hour).Unix(), user)
+	mac := hmac.New(sha1.New, []byte(secret))
+	mac.Write([]byte(username))
+	return []voipResult.ICEServer{{URLs: urls, Username: username, Credential: base64.StdEncoding.EncodeToString(mac.Sum(nil))}}
+}
+
 func LivekitInfoHandler(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	response.Ok(c, voipResult.LivekitInfo{
-		Enabled: config.C.Livekit.Enabled,
-		Host:    config.C.Livekit.Host,
+		ICEServers: turnConfig(c.GetString("userId"), os.Getenv("LINYU_TURN_URLS"), os.Getenv("LINYU_TURN_SECRET"), time.Now()),
+		Enabled:    config.C.Livekit.Enabled,
+		Host:       config.C.Livekit.Host,
 	})
 }
 
