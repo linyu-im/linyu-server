@@ -42,9 +42,24 @@ func UserUploadCheckHandler(c *gin.Context) {
 		return
 	}
 
+	chunkSize := param.ChunkSize
+	// Older clients omit chunkSize. If both 4 and 5 MiB fit, their offsets
+	// cannot be distinguished safely. Re-upload instead of guessing.
+	if chunkSize == 0 && param.FileSize > 0 {
+		for _, size := range []int64{4 << 20, 5 << 20} {
+			if (param.FileSize-1)/size+1 == int64(param.TotalChunk) {
+				if chunkSize != 0 && param.TotalChunk > 1 {
+					chunkSize = 0
+					break
+				}
+				chunkSize = size
+			}
+		}
+	}
 	response.Ok(c, &driveResult.CheckUploadStatusResult{
 		Uploaded:       false,
-		UploadedChunks: storage.GetUploadChunkInfo(param.FileHash),
+		ChunkSize:      chunkSize,
+		UploadedChunks: storage.GetUploadChunks(param.FileHash, param.FileSize, chunkSize),
 	})
 }
 
@@ -80,7 +95,7 @@ func UserUploadMergeHandler(c *gin.Context) {
 		response.Fail(c, err.Error())
 		return
 	}
-	err, storagePath := storage.MergeChunk(param.FileHash, param.TotalChunk, param.FileName, "clouddrive")
+	err, storagePath := storage.MergeSizedChunk(param.FileHash, param.TotalChunk, param.FileName, "clouddrive", param.FileSize)
 	if err != nil {
 		response.Fail(c, err.Error())
 		return

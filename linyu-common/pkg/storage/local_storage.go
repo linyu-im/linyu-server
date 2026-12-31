@@ -155,6 +155,10 @@ func writeLocalFile(target string, write func(io.Writer) error) error {
 }
 
 func (s *LocalStorage) Merge(fileKey string, chunkDir string, totalChunks int) (string, error) {
+	return s.mergeSized(fileKey, chunkDir, totalChunks, 0)
+}
+
+func (s *LocalStorage) mergeSized(fileKey string, chunkDir string, totalChunks int, fileSize int64) (string, error) {
 	if totalChunks <= 0 {
 		return "", fmt.Errorf("invalid totalChunks: %d", totalChunks)
 	}
@@ -166,17 +170,22 @@ func (s *LocalStorage) Merge(fileKey string, chunkDir string, totalChunks int) (
 		return "", err
 	}
 	err = writeLocalFile(fullPath, func(w io.Writer) error {
+		var merged int64
 		for i := 0; i < totalChunks; i++ {
 			partPath := filepath.Join(chunkDir, fmt.Sprintf("%d.part", i))
 			partData, err := os.Open(partPath)
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(w, partData)
+			n, err := io.Copy(w, partData)
+			merged += n
 			partData.Close()
 			if err != nil {
 				return err
 			}
+		}
+		if fileSize > 0 && merged != fileSize {
+			return fmt.Errorf("unexpected merged size, please re-upload chunks")
 		}
 		return nil
 	})

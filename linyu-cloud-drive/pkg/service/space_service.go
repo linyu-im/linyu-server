@@ -15,6 +15,7 @@ import (
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/db"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/localtime"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/utils"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
@@ -24,7 +25,9 @@ func newSpaceService() *spaceService {
 	return &spaceService{}
 }
 
-type spaceService struct{}
+type spaceService struct {
+	initializing singleflight.Group
+}
 
 // CheckUserSpaceQuota 校验用户空间容量是否足够容纳本次上传文件
 func (s *spaceService) CheckUserSpaceQuota(userId string, fileSize int64) error {
@@ -89,6 +92,22 @@ func filterTopLevelSpaceFiles(files []*driveModel.SpaceFile) []*driveModel.Space
 }
 
 func (s *spaceService) GetOrCreateUserSpace(userId string) (*driveModel.Space, error) {
+	if space := driveDao.SpaceDao.GetByTypeAndTargetID(db.RDB, constant.SpaceType.User, userId); space != nil {
+		return space, nil
+	}
+	// 首次打开会并行加载容量、文件和目录。只合并同一用户的初始化，不缓存容量查询。
+	result, err, _ := s.initializing.Do(userId, func() (any, error) {
+		return s.initializeUserSpace(userId)
+	})
+	if err != nil {
+		return nil, err
+	}
+	space := *result.(*driveModel.Space)
+	return &space, nil
+}
+
+func (s *spaceService) initializeUserSpace(userId string) (*driveModel.Space, error) {
+	// 其他请求可能已在首次查询和进入初始化之间完成创建。
 	if space := driveDao.SpaceDao.GetByTypeAndTargetID(db.RDB, constant.SpaceType.User, userId); space != nil {
 		return space, nil
 	}

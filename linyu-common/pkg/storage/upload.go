@@ -49,6 +49,45 @@ const sessionField = "session"
 
 // GetUploadChunkInfo 获取网盘可续传切片。对象存储只返回当前会话中仍有凭据的分片。
 func GetUploadChunkInfo(fileHash string) []string {
+	return GetUploadChunks(fileHash, 0, 0)
+}
+
+// Cache the size alongside the ETag. Old entries without a known size must
+// be uploaded again instead of silently mixing parts from different layouts.
+func readPart(value string) (string, int64) {
+	raw, etag, ok := strings.Cut(value, ":")
+	if !ok || !strings.HasPrefix(raw, "bytes=") {
+		return "", 0
+	}
+	size, err := strconv.ParseInt(strings.TrimPrefix(raw, "bytes="), 10, 64)
+	if err != nil || size <= 0 {
+		return "", 0
+	}
+	return etag, size
+}
+
+// GetUploadChunks only advertises chunks at valid byte boundaries.
+func GetUploadChunks(fileHash string, fileSize, chunkSize int64) []string {
+	matches := func(index string, size int64) bool {
+		if fileSize == 0 && chunkSize == 0 {
+			return size > 0
+		}
+		i, err := strconv.ParseInt(index, 10, 32)
+		if err != nil || i < 0 || fileSize <= 0 || chunkSize <= 0 || i > (fileSize-1)/chunkSize {
+			return false
+		}
+		if size != min(chunkSize, fileSize-i*chunkSize) {
+			return false
+		}
+		// A 4 MiB part of a 9 MiB upload can be either [4,8) or [5,9).
+		// Without an offset, only reuse ranges with a unique interpretation.
+		for _, other := range []int64{4 << 20, 5 << 20} {
+			if i > 0 && chunkSize != other && size == min(other, fileSize-i*other) {
+				return false
+			}
+		}
+		return true
+	}
 	scope := chunkScope("clouddrive", fileHash)
 	if _, ok := S.(MultipartStorage); ok {
 		key := fmt.Sprintf(constant.RedisKey.UploadMultipart, scope)
@@ -64,8 +103,8 @@ func GetUploadChunkInfo(fileHash string) []string {
 			return []string{}
 		}
 		chunks := make([]string, 0, len(fields)-1)
-		for index, etag := range fields {
-			if index != sessionField && etag != "" {
+		for index, value := range fields {
+			if etag, size := readPart(value); index != sessionField && etag != "" && matches(index, size) {
 				chunks = append(chunks, index)
 			}
 		}
@@ -81,7 +120,7 @@ func GetUploadChunkInfo(fileHash string) []string {
 	present := chunks[:0]
 	for _, chunk := range chunks {
 		info, err := os.Stat(filepath.Join(dir, chunk+".part"))
-		if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if err == nil && info.Mode().IsRegular() && matches(chunk, info.Size()) {
 			present = append(present, chunk)
 		}
 	}
@@ -118,26 +157,23 @@ func uploadChunkMultipart(ms MultipartStorage, chunkFile *multipart.FileHeader, 
 	}
 
 	chunkIndex := strconv.Itoa(int(index))
-	etag, err := db.CacheDB.HGet(key, chunkIndex)
+	// The client has already skipped reusable chunks. A part sent explicitly
+	// may replace another layout's same-sized chunk at a different offset.
+	file, err := chunkFile.Open()
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	etag, err := ms.UploadPart(session.FileKey, session.UploadID, index+1, file, chunkFile.Size)
 	if err != nil {
 		return err
 	}
 	if etag == "" {
-		file, err := chunkFile.Open()
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		etag, err = ms.UploadPart(session.FileKey, session.UploadID, index+1, file, chunkFile.Size)
-		if err != nil {
-			return err
-		}
-		if etag == "" {
-			return fmt.Errorf("empty ETag for part %d", index)
-		}
+		return fmt.Errorf("empty ETag for part %d", index)
 	}
 	// 会话、序号、ETag 使用同一个过期时间。迟到的分片不能写入后来创建的会话。
-	ok, err := db.CacheDB.UpdateHashIf(key, sessionField, meta, map[string]string{chunkIndex: etag}, uploadChunkTTL)
+	value := fmt.Sprintf("bytes=%d:%s", chunkFile.Size, etag)
+	ok, err := db.CacheDB.UpdateHashIf(key, sessionField, meta, map[string]string{chunkIndex: value}, uploadChunkTTL)
 	if err != nil {
 		return err
 	}
@@ -222,17 +258,31 @@ func uploadChunkToLocal(chunkFile *multipart.FileHeader, chunkIndex, scope strin
 
 // MergeChunk 切片合并（S3/OSS 仅 CompleteMultipart，本地再拼盘）
 func MergeChunk(fileHash string, totalChunks int, fileName string, storagePrefix string) (error, string) {
+	return MergeSizedChunk(fileHash, totalChunks, fileName, storagePrefix, 0)
+}
+
+// MergeSizedChunk verifies the actual bytes before committing the object.
+func MergeSizedChunk(fileHash string, totalChunks int, fileName string, storagePrefix string, fileSize int64) (error, string) {
+	if fileSize < 0 {
+		return fmt.Errorf("invalid file size"), ""
+	}
 	if totalChunks <= 0 {
 		return fmt.Errorf("invalid totalChunks: %d", totalChunks), ""
 	}
 	if ms, ok := S.(MultipartStorage); ok {
-		return mergeChunkMultipart(ms, chunkScope(storagePrefix, fileHash), totalChunks)
+		return mergeChunkMultipart(ms, chunkScope(storagePrefix, fileHash), totalChunks, fileSize)
 	}
 
 	fileKey := buildUploadFileKey(fileHash, fileName, storagePrefix)
 	scope := chunkScope(storagePrefix, fileHash)
 	chunkDir := fmt.Sprintf(tempDir, scope)
-	storagePath, err := S.Merge(fileKey, chunkDir, totalChunks)
+	var storagePath string
+	var err error
+	if local, ok := S.(*LocalStorage); ok {
+		storagePath, err = local.mergeSized(fileKey, chunkDir, totalChunks, fileSize)
+	} else {
+		storagePath, err = S.Merge(fileKey, chunkDir, totalChunks)
+	}
 	if err != nil {
 		return err, ""
 	}
@@ -244,7 +294,7 @@ func MergeChunk(fileHash string, totalChunks int, fileName string, storagePrefix
 	return nil, storagePath
 }
 
-func mergeChunkMultipart(ms MultipartStorage, scope string, totalChunks int) (error, string) {
+func mergeChunkMultipart(ms MultipartStorage, scope string, totalChunks int, fileSize int64) (error, string) {
 	key := fmt.Sprintf(constant.RedisKey.UploadMultipart, scope)
 	fields, err := db.CacheDB.HGetAll(key)
 	if err != nil {
@@ -254,16 +304,21 @@ func mergeChunkMultipart(ms MultipartStorage, scope string, totalChunks int) (er
 	if err != nil {
 		return err, ""
 	}
-	if len(fields)-1 != totalChunks {
+	if len(fields)-1 < totalChunks {
 		return fmt.Errorf("unexpected multipart part count, please re-upload chunks"), ""
 	}
 	parts := make([]CompletedPartInfo, totalChunks)
+	var merged int64
 	for i := 0; i < totalChunks; i++ {
-		etag := fields[strconv.Itoa(i)]
+		etag, size := readPart(fields[strconv.Itoa(i)])
 		if etag == "" {
 			return fmt.Errorf("missing uploaded part: %d", i), ""
 		}
 		parts[i] = CompletedPartInfo{PartNumber: int32(i + 1), ETag: etag}
+		merged += size
+	}
+	if fileSize > 0 && merged != fileSize {
+		return fmt.Errorf("unexpected multipart size, please re-upload chunks"), ""
 	}
 
 	storagePath, err := ms.CompleteMultipart(session.FileKey, session.UploadID, parts)
