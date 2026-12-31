@@ -23,7 +23,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
 COPY mian.go ./
-COPY assets ./assets
+COPY assets/email_templates ./assets/email_templates
+COPY assets/locales ./assets/locales
+COPY assets/config/config.example.yml ./assets/config/config.example.yml
 COPY linyu-ai ./linyu-ai
 COPY linyu-application ./linyu-application
 COPY linyu-auth ./linyu-auth

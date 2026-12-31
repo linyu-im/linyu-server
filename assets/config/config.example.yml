@@ -1,0 +1,104 @@
+# 复制到 assets/config/config.yml 后设置独立的 JWT 密钥。不要提交本机配置。
+# 本地开发使用 SQLite。接入外部服务前请替换对应地址和凭据。
+server:
+  port: 9088
+  route-prefix: /api
+  node-id: 1
+
+jwt:
+  secret: "REPLACE_WITH_YOUR_OWN_RANDOM_SECRET"
+  expire-hours: 24
+
+email:
+  host: ""
+  port: 465
+  form-addr: ""
+  password: ""
+  username: "林语"
+  log-code: false
+  fixed-code: ""
+
+livekit:
+  enabled: false
+  host: ""
+  key: ""
+  secret: ""
+
+cache:
+  type: otter
+  redis:
+    addr: 127.0.0.1:6379
+    password: ""
+    db: 0
+  otter:
+    capacity: 10000
+
+rdb:
+  type: sqlite
+  mysql:
+    host: 127.0.0.1
+    port: 3306
+    user: ""
+    password: ""
+    database: linyu
+    timezone: Asia/Shanghai
+  sqlite:
+    db-path: ./linyu/db
+    db-name: linyu
+
+storage:
+  type: local
+  space-quota: 1073741824
+  local:
+    base-url: http://127.0.0.1:9088
+    file-path: ./linyu/storage
+  oss:
+    base-url: ""
+    endpoint: ""
+    access-key-id: ""
+    access-key-secret: ""
+    bucket-name: ""
+  s3:
+    endpoint: ""
+    access-key-id: ""
+    access-key-secret: ""
+    bucket-name: ""
+    region: ""
+
+event-bus:
+  type: local
+  rocket:
+    namesrv:
+      - 127.0.0.1:9876
+    retry-times: 2
+
+vector:
+  type: chromem
+  chromem:
+    path: ./linyu/chromem
+  weaviate:
+    scheme: http
+    host: localhost:8080
+
+auth:
+  ldap:
+    enabled: false
+    host: ""
+    bind-dn: ""
+    bind-password: ""
+    base-dn: ""
+    user-filter: ""
+    unique:
+      ldap-field: mobile
+      local-field: phone
+  gitee:
+    client-id: ""
+    client-secret: ""
+    redirect-url: ""
+
+ai:
+  embedding:
+    base-url: ""
+    api-key: ""
+    model: text-embedding-3-large
+    dimensions: 1024

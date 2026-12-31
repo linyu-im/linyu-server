@@ -1,4 +1,33 @@
+# Runtime configuration belongs outside Git, including the default -config path.
+/assets/config/*
+!/assets/config/config.example.yml
+/config.yml
+/config.yaml
+*.local.yml
+*.local.yaml
+.env
+.env.*
+!.env.example
+.envrc
+.netrc
+/secrets/
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+*.private.json
+service-account*.json
+*firebase-adminsdk*.json
+/docker-compose.override.y*ml
+/compose.override.y*ml
+
 # Binaries for programs and plugins
+/linyu-server
 *.exe
 *.exe~
 *.dll
@@ -8,6 +37,17 @@
 
 # Debug / build leftovers
 *.tmp
+*.log
+*.bak
+*.orig
+*.rej
+*.swp
+*.patch
+*.diff
+*.prof
+*.pprof
+*.coverprofile
+/coverage/
 **/*.out
 __debug_bin*
 bin/
@@ -17,6 +57,12 @@ dist/
 .vscode/
 .idea/
 .DS_Store
+Thumbs.db
+.agents/
+.codex/
+.claude/
+.cursor/
+.trae/
 
 # Dependencies
 /vendor/
@@ -24,6 +70,21 @@ dist/
 
 # Runtime data (sqlite / chromem / local storage)
 /linyu/
+/linyu-storage/
+/logs/
+/data/
+/backup/
+/backups/
+/delivery/
+/screenshots/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.dump
+*.sql.gz
 
 # Upload temp chunks
 /temp/

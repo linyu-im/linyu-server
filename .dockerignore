@@ -3,6 +3,35 @@
 .github
 .idea
 .vscode
+.agents
+.codex
+.cursor
+.claude
+.trae
+
+# Real server settings must only be supplied at runtime.
+assets/config/*
+!assets/config/config.example.yml
+**/.env
+**/.env.*
+**/.netrc
+**/.envrc
+**/secrets/
+**/*.pem
+**/*.p8
+**/*.p12
+**/*.pfx
+**/*.key
+**/*.keystore
+**/*.jks
+**/id_rsa
+**/id_ed25519
+**/*.private.json
+**/service-account*.json
+**/*firebase-adminsdk*.json
+**/*.local.y*ml
+config.yml
+config.yaml
 
 # Docs / license
 *.md
@@ -11,6 +40,23 @@ LICENSE
 # Local runtime data & binaries
 linyu/
 temp/
+linyu-storage/
+logs/
+data/
+backup/
+backups/
+delivery/
+screenshots/
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.dump
+**/*.log
+**/*.bak
+**/*.sql.gz
+**/*.zip
+**/*.tar
+**/*.tar.gz
 *.exe
 __debug_bin*
 
@@ -23,3 +69,6 @@ vendor/
 Dockerfile*
 .dockerignore
 docker-compose*.yml
+docker-compose*.yaml
+compose*.yml
+compose*.yaml
