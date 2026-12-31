@@ -23,10 +23,11 @@ var deliveryQueues = struct {
 }{bySession: make(map[string]*sessionWriter)}
 
 type sessionWriter struct {
-	refs   int
-	slots  chan struct{}
-	ready  chan *delivery
-	writer chan struct{}
+	membership sync.RWMutex
+	refs       int
+	slots      chan struct{}
+	ready      chan *delivery
+	writer     chan struct{}
 
 	retryMu sync.Mutex
 	retries map[[2]string]*retrySnapshot
@@ -111,13 +112,14 @@ func (q *sendPermit) release(sessionID string) {
 }
 
 type delivery struct {
-	userID     string
-	message    *basicModel.Message
-	recipients []basicDao.ChatRecipient
-	result     *basicModel.Message
-	err        error
-	done       chan struct{}
-	tracked    bool
+	mentionTargets map[string]bool
+	userID         string
+	message        *basicModel.Message
+	recipients     []basicDao.ChatRecipient
+	result         *basicModel.Message
+	err            error
+	done           chan struct{}
+	tracked        bool
 }
 
 // 同一笔发送的重试共用一次通知。关闭 done 后，快照只读。
@@ -363,6 +365,7 @@ func saveGroupBatch(tx *gorm.DB, batch []*delivery, candidates []basicModel.Mess
 	recipients := slices.Clone(batch[0].recipients)
 	for i := range recipients {
 		recipients[i].Incoming = 0
+		recipients[i].MentionID = ""
 	}
 	var fresh []*basicModel.Message
 	for i, item := range batch {
@@ -388,7 +391,8 @@ func saveGroupBatch(tx *gorm.DB, batch []*delivery, candidates []basicModel.Mess
 			next.ID = id
 		} else {
 			next.ID = utils.GenerateSfIDString()
-			if next.ID <= fresh[len(fresh)-1].ID {
+			prev := fresh[len(fresh)-1].ID
+			if len(next.ID) < len(prev) || (len(next.ID) == len(prev) && next.ID <= prev) {
 				return errors.New("non-increasing batch message ID")
 			}
 		}
@@ -398,6 +402,10 @@ func saveGroupBatch(tx *gorm.DB, batch []*delivery, candidates []basicModel.Mess
 		}
 		for j, r := range item.recipients {
 			recipients[j].Incoming += r.Incoming
+			// 批内只有新写入且确实提及该成员的消息才能推进提醒位置。
+			if item.mentionTargets[r.UserID] {
+				recipients[j].MentionID = next.ID
+			}
 		}
 	}
 	if len(fresh) == 0 {

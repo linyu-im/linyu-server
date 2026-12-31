@@ -15,11 +15,12 @@ type UserInfoParam struct {
 }
 
 type UserUpdateProfileParam struct {
-	Username  string `json:"username"`
-	Gender    string `json:"gender"`
-	Birthday  string `json:"birthday"`
-	Signature string `json:"signature"`
-	Location  string `json:"location"`
+	Username       string `json:"username"`
+	Gender         string `json:"gender"`
+	Birthday       string `json:"birthday"`
+	Signature      string `json:"signature"`
+	ClearSignature bool   `json:"clearSignature"`
+	Location       string `json:"location"`
 }
 
 type UserSearchParam struct {

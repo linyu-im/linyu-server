@@ -15,15 +15,24 @@ func newUserBadgeDao() *userBadgeDao {
 type userBadgeDao struct{}
 
 func (d *userBadgeDao) UpsertLastReadID(db *gorm.DB, userId string, badgeCode string, lastReadId string) error {
+	_, err := d.AdvanceLastReadID(db, userId, badgeCode, lastReadId)
+	return err
+}
+
+// 条件更新避免多端迟到的请求覆盖更新的已读位置，只有真正推进才通知其他设备。
+func (d *userBadgeDao) AdvanceLastReadID(db *gorm.DB, userId, badgeCode, lastReadId string) (bool, error) {
 	badge := &basicModel.UserBadge{
 		UserID:     userId,
 		BadgeCode:  badgeCode,
-		LastReadID: lastReadId,
+		LastReadID: "0",
 	}
-	return db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "user_id"}, {Name: "badge_code"}},
-		DoUpdates: clause.AssignmentColumns([]string{"last_read_id", "updated_at"}),
-	}).Create(badge).Error
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(badge).Error; err != nil {
+		return false, err
+	}
+	tx := db.Model(&basicModel.UserBadge{}).Where("user_id = ? AND badge_code = ?", userId, badgeCode).
+		Where("(LENGTH(last_read_id) < ? OR (LENGTH(last_read_id) = ? AND last_read_id < ?))", len(lastReadId), len(lastReadId), lastReadId).
+		Update("last_read_id", lastReadId)
+	return tx.RowsAffected > 0, tx.Error
 }
 
 func (d *userBadgeDao) ListByUserId(db *gorm.DB, userId string) ([]*basicModel.UserBadge, error) {

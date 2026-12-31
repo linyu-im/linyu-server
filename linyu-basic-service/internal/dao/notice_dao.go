@@ -34,7 +34,7 @@ func (d *noticeDao) CountAfterLastReadId(db *gorm.DB, userId string, noticeType 
 	tx := db.Model(&basicModel.Notice{}).
 		Where("user_id = ? AND type = ?", userId, noticeType)
 	if lastReadId != "" && lastReadId != "0" {
-		tx = tx.Where("id > ?", lastReadId)
+		tx = afterMessageID(tx, lastReadId)
 	}
 	var count int64
 	if err := tx.Count(&count).Error; err != nil {

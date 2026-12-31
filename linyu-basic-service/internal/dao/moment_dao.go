@@ -24,12 +24,10 @@ func (d momentDao) Create(db *gorm.DB, moment *basicModel.Moment) error {
 	return nil
 }
 
-func (d momentDao) GetMomentById(db *gorm.DB, momentId string) *basicModel.Moment {
+func (d momentDao) GetVisibleMomentById(db *gorm.DB, userId, momentId string) (*basicModel.Moment, error) {
 	result := &basicModel.Moment{}
-	if err := db.First(result, "id = ?", momentId).Error; err != nil {
-		return nil
-	}
-	return result
+	err := d.BuildMomentQuery(db, userId, "").Where("t_moment.id = ?", momentId).Take(result).Error
+	return result, err
 }
 
 func (d momentDao) BuildMomentQuery(db *gorm.DB, userId string, viewUserId string) *gorm.DB {

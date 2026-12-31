@@ -33,6 +33,8 @@ common:
   internal-error: "内部服务错误"
 
 basic:
+  moment:
+    unavailable: "这条过往已删除或不再可见"
   contacts:
     rel-already-exists: "关系已经存在"
     rel-no-exists: "关系不存在"

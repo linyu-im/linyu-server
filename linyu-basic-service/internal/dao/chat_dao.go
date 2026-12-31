@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 
 	basicModel "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/model"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/constant"
@@ -33,7 +34,9 @@ func (d *chatDao) ChatList(db *gorm.DB, userId string) ([]*basicModel.Chat, erro
 }
 
 func (d *chatDao) ContactsChatList(db *gorm.DB, userId string) ([]*basicModel.Chat, error) {
-	var chatList []*basicModel.Chat
+	// Scan leaves the destination untouched for zero rows. Return [] so clients
+	// can replace their last cached conversation after a delete on another device.
+	chatList := make([]*basicModel.Chat, 0)
 
 	err := db.Table("t_chat AS c").
 		Select(`
@@ -48,6 +51,11 @@ func (d *chatDao) ContactsChatList(db *gorm.DB, userId string) ([]*basicModel.Ch
 		Joins("LEFT JOIN t_user u ON u.id = c.peer_id AND u.deleted_at IS NULL").
 		Joins("LEFT JOIN t_group g ON g.id = c.peer_id AND g.deleted_at IS NULL").
 		Where("c.user_id = ? AND c.deleted_at IS NULL", userId).
+		// 旧版本在退群后重试发送可能留下失败预览，不能据此重新展示失效的群。
+		Where(`c.scene_type <> 'group' OR (g.id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM t_group_member gm WHERE gm.group_id = c.peer_id
+			AND gm.user_id = c.user_id AND gm.deleted_at IS NULL
+		))`).
 		Order("ct.is_top DESC, c.updated_at DESC").
 		Scan(&chatList).Error
 
@@ -90,6 +98,7 @@ func (d *chatDao) Create(db *gorm.DB, chat *basicModel.Chat) error {
 type ChatRecipient struct {
 	UserID, PeerID string
 	ChatID         string
+	MentionID      string
 	Incoming       int
 	Active         bool
 }
@@ -180,6 +189,7 @@ func applyWithLockedChats(tx *gorm.DB, message *basicModel.Message, recipients [
 				SessionID: message.SessionID, SceneType: message.SceneType, LastMsgID: message.ID, LastMsgContent: message}
 			if !target.Active {
 				chat.UnreadNum = target.Incoming
+				chat.UnreadMentionID = target.MentionID
 			}
 			create = append(create, chat)
 			continue
@@ -227,6 +237,23 @@ func updatePreviews(tx *gorm.DB, message *basicModel.Message, refresh []ChatReci
 			preview("last_msg_content", string(content)),
 			preview("updated_at", localtime.Now()),
 			preview("last_msg_id", message.ID),
+		}
+		// 提醒和未读数写在同一条 UPDATE 中。普通消息只更新预览，不覆盖未读提醒。
+		var cases strings.Builder
+		var args []any
+		for _, target := range targets {
+			mentionID := target.MentionID
+			if target.Active && target.Incoming > 0 {
+				mentionID = ""
+			} else if mentionID == "" {
+				continue
+			}
+			cases.WriteString(" WHEN ? THEN ?")
+			args = append(args, target.UserID, mentionID)
+		}
+		if len(args) > 0 {
+			set = append(set, clause.Assignment{Column: clause.Column{Name: "unread_mention_id"},
+				Value: gorm.Expr("CASE user_id"+cases.String()+" ELSE unread_mention_id END", args...)})
 		}
 		query := tx.Model(&basicModel.Chat{}).Where("session_id = ? AND user_id IN ?", message.SessionID, ids)
 		if len(keys) > 0 {
@@ -277,22 +304,36 @@ func (d *chatDao) touchUpdatedAtByIdAndUserId(db *gorm.DB, userId string, chatId
 		}).Error
 }
 
-func (d *chatDao) DeleteByIdAndUserId(db *gorm.DB, userId string, chatId string) error {
-	return db.Unscoped().Where("user_id = ? AND id = ?", userId, chatId).Delete(&basicModel.Chat{}).Error
+func (d *chatDao) DeleteByIdAndUserId(db *gorm.DB, userId string, chatId string) (bool, error) {
+	result := db.Unscoped().Where("user_id = ? AND id = ?", userId, chatId).Delete(&basicModel.Chat{})
+	return result.RowsAffected > 0, result.Error
 }
 
 func unreadAfter(db *gorm.DB, userId, lastReadId string) *gorm.DB {
-	return db.Model(&basicModel.Message{}).Select("COUNT(*)").
-		Where("session_id = t_chat.session_id AND id > ? AND from_id <> ?", lastReadId, userId)
+	query := db.Model(&basicModel.Message{}).Select("COUNT(*)").
+		Where("session_id = t_chat.session_id AND from_id <> ?", userId)
+	return afterMessageID(query, lastReadId)
+}
+
+// 旧回执只清除已看到的提醒，不能清掉在请求途中才到的另一条提醒。
+func readColumns(count any, through string) map[string]any {
+	var mention any = ""
+	if through != "" {
+		mention = gorm.Expr(`CASE WHEN LENGTH(unread_mention_id) < ? OR
+			(LENGTH(unread_mention_id) = ? AND unread_mention_id <= ?)
+			THEN '' ELSE unread_mention_id END`, len(through), len(through), through)
+	}
+	return map[string]any{"unread_num": count, "unread_mention_id": mention}
 }
 
 // TryMarkRead 在同一非锁定快照内读出会话和剩余条数。只有被确认的
 // 会话仍处于该状态才更新。单条 UPDATE 自动提交，不跨客户端往返持锁。
-func (d *chatDao) TryMarkRead(db *gorm.DB, userId, chatId, lastReadId string) (bool, error) {
+func (d *chatDao) TryMarkRead(db *gorm.DB, userId, chatId, lastReadId string) (done, changed bool, err error) {
 	chat := db.Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&basicModel.Chat{}).
 		Where("id = ? AND user_id = ? AND unread_num > 0", chatId, userId)
 	if lastReadId == "" {
-		return true, chat.UpdateColumn("unread_num", 0).Error
+		update := chat.UpdateColumns(readColumns(0, ""))
+		return true, update.RowsAffected > 0, update.Error
 	}
 	var snapshot struct {
 		SessionID string
@@ -304,32 +345,43 @@ func (d *chatDao) TryMarkRead(db *gorm.DB, userId, chatId, lastReadId string) (b
 		Select("session_id, last_msg_id, unread_num, (?) AS remaining", unreadAfter(db, userId, lastReadId)).
 		Limit(1).Find(&snapshot)
 	if read.Error != nil || read.RowsAffected == 0 || snapshot.Remaining >= snapshot.UnreadNum {
-		return true, read.Error
+		return true, false, read.Error
 	}
 	update := chat.Where("session_id = ? AND COALESCE(last_msg_id, '') = ? AND unread_num = ?",
 		snapshot.SessionID, snapshot.LastMsgID, snapshot.UnreadNum).
-		UpdateColumn("unread_num", snapshot.Remaining)
-	return update.RowsAffected > 0, update.Error
+		UpdateColumns(readColumns(snapshot.Remaining, lastReadId))
+	return update.RowsAffected > 0, update.RowsAffected > 0, update.Error
 }
 
 func (d *chatDao) ClearUnreadByIdAndUserId(db *gorm.DB, userId, chatId, lastReadId string) error {
+	_, err := d.AdvanceRead(db, userId, chatId, lastReadId)
+	return err
+}
+
+func (d *chatDao) AdvanceRead(db *gorm.DB, userId, chatId, lastReadId string) (bool, error) {
 	chat := db.Model(&basicModel.Chat{}).Where("id = ? AND user_id = ? AND unread_num > 0", chatId, userId)
-	if lastReadId == "" {
-		return chat.UpdateColumn("unread_num", 0).Error
+	columns := readColumns(0, "")
+	if lastReadId != "" {
+		// SQLite 对值相同的更新也返回命中行数。旧回执不应产生跨端回声。
+		remaining := unreadAfter(db, userId, lastReadId)
+		chat = chat.Where("unread_num > (?)", remaining)
+		columns = readColumns(gorm.Expr("(?)", remaining), lastReadId)
 	}
-	// 请求在途时的新消息要保留；迟到的旧请求不能恢复已读计数。
-	minFn := "LEAST"
-	if db.Dialector.Name() == "sqlite" {
-		minFn = "MIN"
-	}
-	remaining := unreadAfter(db, userId, lastReadId)
-	return chat.UpdateColumn("unread_num", gorm.Expr(minFn+"(unread_num, (?))", remaining)).Error
+	update := chat.UpdateColumns(columns)
+	return update.RowsAffected > 0, update.Error
 }
 
 func (d *chatDao) UnscopedDeleteByGroupId(db *gorm.DB, groupId string) error {
 	return db.Unscoped().Where("peer_id = ? AND scene_type = ?", groupId, constant.SceneType.Group).Delete(&basicModel.Chat{}).Error
 }
 
-func (d *chatDao) UnscopedDeleteByUserIdAndPeerId(db *gorm.DB, userId string, peerId string) error {
-	return db.Unscoped().Where("user_id = ? AND peer_id = ?", userId, peerId).Delete(&basicModel.Chat{}).Error
+func (d *chatDao) DeletePrivateChat(db *gorm.DB, userId, peerId string) error {
+	return db.Unscoped().Where("user_id = ? AND peer_id = ?", userId, peerId).
+		Where("(scene_type = ? OR scene_type = '' OR scene_type IS NULL)", constant.SceneType.User).
+		Delete(&basicModel.Chat{}).Error
+}
+
+func (d *chatDao) DeleteGroupChat(db *gorm.DB, userId, groupId string) error {
+	return db.Unscoped().Where("user_id = ? AND peer_id = ? AND scene_type = ?", userId, groupId, constant.SceneType.Group).
+		Delete(&basicModel.Chat{}).Error
 }

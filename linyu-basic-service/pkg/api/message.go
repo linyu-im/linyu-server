@@ -112,7 +112,7 @@ func MergeMsgFileChunkHandler(c *gin.Context) {
 		return
 	}
 	currentUserId := c.GetString("userId")
-	err, storagePath := storage.MergeChunk(param.FileHash, param.TotalChunk, param.FileName, "msgfile/"+currentUserId)
+	err, storagePath := storage.MergeSizedChunk(param.FileHash, param.TotalChunk, param.FileName, "msgfile/"+currentUserId, param.FileSize)
 	if err != nil {
 		response.Fail(c, err.Error())
 		return

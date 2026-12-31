@@ -14,7 +14,7 @@ func init() {
 // NoticeGroupListHandler 查询群通知列表
 func NoticeGroupListHandler(c *gin.Context) {
 	currentUserId := c.GetString("userId")
-	list, err := basicService.NoticeService.GroupList(currentUserId)
+	list, err := basicService.NoticeService.GroupNotices(currentUserId, c.Query("peek") != "1")
 	if err != nil {
 		response.Fail(c, err.Error())
 		return

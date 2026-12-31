@@ -11,10 +11,13 @@ import (
 	"github.com/linyu-im/linyu-server/linyu-basic-service/pkg/result"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/constant"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/db"
+	"github.com/linyu-im/linyu-server/linyu-common/pkg/event"
+	"github.com/linyu-im/linyu-server/linyu-common/pkg/event/eventbus"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/request"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/response"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/utils"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var GroupService = newGroupService()
@@ -25,10 +28,73 @@ func newGroupService() *groupService {
 
 type groupService struct{}
 
+// 成员变更必须等同一进程中使用旧成员快照的消息完成提交，避免移除后写回会话。
+// 群行锁与入群审批保持一致，避免并发邀请重复加入。
+func changeGroup(groupID string, apply func(*gorm.DB, *basicModel.Group) error) error {
+	sessionID := utils.GenerateGroupSessionID(groupID)
+	q := acquireWriter(sessionID)
+	defer q.release(sessionID)
+	q.membership.Lock()
+	defer q.membership.Unlock()
+	return db.RDB.Transaction(func(tx *gorm.DB) error {
+		var group basicModel.Group
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", groupID).First(&group).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errors.New("param.error")
+			}
+			return err
+		}
+		return apply(tx, &group)
+	})
+}
+
+// 仅在事务提交后通知相关用户刷新通讯录，不生成聊天消息或入群申请。
+func notifyGroupChange(actor, groupID, action string, targets []string) {
+	if len(targets) == 0 {
+		return
+	}
+	_ = eventbus.GlobalBus.Publish(event.WsDataEvent{
+		FromUserId: actor,
+		ToUserIds:  targets,
+		Data: &event.WsData{
+			SeqId:   utils.GenerateSfIDString(),
+			Type:    constant.WsDataType.Notify,
+			Content: map[string]string{"action": action, "groupId": groupID},
+		},
+	})
+}
+
+// 已加入或离开的用户有单独的通知。其他成员（含操作者的其他端）也需要刷新。
+func notifyGroupRoster(actor, groupID string, alreadyNotified ...string) {
+	skip := make(map[string]bool, len(alreadyNotified))
+	for _, id := range alreadyNotified {
+		skip[id] = true
+	}
+	var remaining []string
+	for _, id := range GroupService.GetMemberUserIdsByGroupId(groupID) {
+		if !skip[id] {
+			remaining = append(remaining, id)
+		}
+	}
+	notifyGroupChange(actor, groupID, "group_members_changed", remaining)
+}
+
+func uniqueInvitees(inviter string, ids []string) []string {
+	seen := map[string]bool{inviter: true, "": true}
+	var result []string
+	for _, id := range ids {
+		if !seen[id] {
+			result = append(result, id)
+			seen[id] = true
+		}
+	}
+	return result
+}
+
 func (s groupService) GroupCreate(userId string, param *basicParam.GroupCreateParam) (*basicModel.Group, error) {
 	// 邀请的用户必须是好友
 	var friendIds = []string{userId}
-	for _, friendId := range param.GroupMemberList {
+	for _, friendId := range uniqueInvitees(userId, param.GroupMemberList) {
 		if is := basicDao.ContactsDao.IsFriendBothAnd(db.RDB, userId, friendId); is {
 			friendIds = append(friendIds, friendId)
 		}
@@ -84,6 +150,8 @@ func (s groupService) GroupCreate(userId string, param *basicParam.GroupCreatePa
 		return nil, err
 	}
 	basicDao.GroupDao.UpdateMaxGroupNumberCache(number)
+	notifyGroupChange(userId, group.ID, "group_joined", friendIds[1:])
+	notifyGroupChange(userId, group.ID, "group_members_changed", []string{userId})
 	return group, nil
 }
 
@@ -112,18 +180,21 @@ func createGroupContactIfNotExist(tx *gorm.DB, userID, groupID string) error {
 }
 
 func (s groupService) GroupDissolve(userId string, param *basicParam.GroupDissolveParam) error {
-	// 验收是否是群主
-	if !s.IsOwnerUser(param.GroupId, userId) {
-		return errors.New("param.error")
-	}
-	// 先获取群成员和群信息，用于后续发送通知
-	memberIds := s.GetMemberUserIdsByGroupId(param.GroupId)
+	var memberIds []string
 	extra, _ := json.Marshal(basicModel.GroupNoticeExtra{
 		GroupID: param.GroupId,
 		Status:  constant.GroupNoticeStatus.Dissolve,
 	})
 
-	err := db.RDB.Transaction(func(tx *gorm.DB) error {
+	err := changeGroup(param.GroupId, func(tx *gorm.DB, group *basicModel.Group) error {
+		if group.OwnerUserID != userId {
+			return errors.New("param.error")
+		}
+		var err error
+		memberIds, err = basicDao.GroupMemberDao.GetMemberUserIdsByGroupId(tx, param.GroupId)
+		if err != nil {
+			return err
+		}
 		// 清空群成员
 		if err := basicDao.GroupMemberDao.UnscopedDeleteMemberByGroupId(tx, param.GroupId); err != nil {
 			return err
@@ -137,6 +208,9 @@ func (s groupService) GroupDissolve(userId string, param *basicParam.GroupDissol
 			return err
 		}
 		// 删除群聊
+		if err := pendingGroupRequests(tx, group.ID).Update("status", constant.ApplyStatus.Cancel).Error; err != nil {
+			return err
+		}
 		if err := basicDao.GroupDao.DeleteById(tx, param.GroupId); err != nil {
 			return err
 		}
@@ -158,6 +232,7 @@ func (s groupService) GroupDissolve(userId string, param *basicParam.GroupDissol
 		})
 	}
 	_ = basicDao.NoticeDao.CreateBatch(db.RDB, notices)
+	notifyGroupChange(userId, param.GroupId, "group_dissolved", memberIds)
 	return nil
 }
 
@@ -178,24 +253,15 @@ func (s groupService) IsGroupMember(groupId string, userId string) bool {
 }
 
 func (s groupService) InviteMember(userId string, param *basicParam.GroupInviteMemberParam) error {
-	// 验证是否是群成员
-	if !s.IsGroupMember(param.GroupId, userId) {
-		return errors.New("param.error")
-	}
-	// 过滤非好友用户和已经存在的用户
 	var friendIds []string
-	for _, friendId := range param.GroupMemberList {
-		if is := basicDao.ContactsDao.IsContactByUserAndPeer(db.RDB, userId, friendId); !is {
-			continue
+	err := changeGroup(param.GroupId, func(tx *gorm.DB, group *basicModel.Group) error {
+		if basicDao.GroupMemberDao.GetGroupMemberByGroupIdAndUserId(tx, group.ID, userId) == nil {
+			return errors.New("param.error")
 		}
-		if is := s.IsGroupMember(param.GroupId, friendId); is {
-			continue
-		}
-		friendIds = append(friendIds, friendId)
-	}
-	err := db.RDB.Transaction(func(tx *gorm.DB) error {
-		// 群成员关系新建
-		for _, id := range friendIds {
+		for _, id := range uniqueInvitees(userId, param.GroupMemberList) {
+			if !basicDao.ContactsDao.IsFriendBothOr(tx, userId, id) || basicDao.GroupMemberDao.GetGroupMemberByGroupIdAndUserId(tx, group.ID, id) != nil {
+				continue
+			}
 			err := basicDao.GroupMemberDao.Create(tx, &basicModel.GroupMember{
 				ID:         utils.GenerateSfIDString(),
 				GroupID:    param.GroupId,
@@ -205,6 +271,16 @@ func (s groupService) InviteMember(userId string, param *basicParam.GroupInviteM
 			if err != nil {
 				return err
 			}
+			if err := createGroupContactIfNotExist(tx, id, param.GroupId); err != nil {
+				return err
+			}
+			friendIds = append(friendIds, id)
+		}
+		if len(friendIds) == 0 {
+			return nil
+		}
+		if err := pendingGroupRequests(tx, group.ID).Where("user_id IN ?", friendIds).Update("status", constant.ApplyStatus.Agree).Error; err != nil {
+			return err
 		}
 		//更新群员数量
 		if err := basicDao.GroupDao.UpdateMemberNum(tx, param.GroupId); err != nil {
@@ -212,35 +288,44 @@ func (s groupService) InviteMember(userId string, param *basicParam.GroupInviteM
 		}
 		return nil
 	})
+	if err == nil && len(friendIds) > 0 {
+		notifyGroupChange(userId, param.GroupId, "group_joined", friendIds)
+		notifyGroupRoster(userId, param.GroupId, friendIds...)
+	}
 	return err
 }
 
 func (s groupService) RemoveMember(userId string, param *basicParam.GroupRemoveMemberParam) error {
-	// 验证是否是群管理
-	if !s.isGroupRole(param.GroupId, userId, constant.MemberRole.Admin) {
-		return errors.New("param.error")
-	}
-
 	var removedIds []string
-	isOwner := s.IsOwnerUser(param.GroupId, userId)
-	err := db.RDB.Transaction(func(tx *gorm.DB) error {
-		for _, id := range param.GroupMemberList {
-			// 群主可移除任何人，管理员只能移除普通成员
-			if !isOwner && !s.isGroupRole(param.GroupId, id, constant.MemberRole.Member) {
+	err := changeGroup(param.GroupId, func(tx *gorm.DB, group *basicModel.Group) error {
+		admin := basicDao.GroupMemberDao.GetGroupMemberByGroupIdAndUserId(tx, group.ID, userId)
+		isOwner := group.OwnerUserID == userId
+		if admin == nil || (!isOwner && admin.MemberRole != constant.MemberRole.Admin) {
+			return errors.New("param.error")
+		}
+		for _, id := range uniqueInvitees(userId, param.GroupMemberList) {
+			target := basicDao.GroupMemberDao.GetGroupMemberByGroupIdAndUserId(tx, group.ID, id)
+			if target == nil || id == group.OwnerUserID || (!isOwner && target.MemberRole != constant.MemberRole.Member) {
 				continue
 			}
 			if err := basicDao.GroupMemberDao.UnscopedRemoveMember(tx, param.GroupId, id); err != nil {
 				return err
 			}
 			// 删除通讯录
-			if err := basicDao.ContactsDao.UnscopedDeleteByUserAndPeerId(tx, id, param.GroupId); err != nil {
+			if err := basicDao.ContactsDao.DeleteGroupContact(tx, id, param.GroupId); err != nil {
 				return err
 			}
 			// 删除聊天列表
-			if err := basicDao.ChatDao.UnscopedDeleteByUserIdAndPeerId(tx, id, param.GroupId); err != nil {
+			if err := basicDao.ChatDao.DeleteGroupChat(tx, id, param.GroupId); err != nil {
 				return err
 			}
 			removedIds = append(removedIds, id)
+		}
+		if len(removedIds) == 0 {
+			return nil
+		}
+		if err := pendingGroupRequests(tx, group.ID).Where("user_id IN ?", removedIds).Update("status", constant.ApplyStatus.Cancel).Error; err != nil {
+			return err
 		}
 		//更新群员数量
 		if err := basicDao.GroupDao.UpdateMemberNum(tx, param.GroupId); err != nil {
@@ -269,15 +354,17 @@ func (s groupService) RemoveMember(userId string, param *basicParam.GroupRemoveM
 			})
 		}
 		_ = basicDao.NoticeDao.CreateBatch(db.RDB, notices)
+		notifyGroupChange(userId, param.GroupId, "group_removed", removedIds)
+		notifyGroupRoster(userId, param.GroupId)
 	}
 	return nil
 }
 
 func (s groupService) TransferOwner(userId string, param *basicParam.GroupTransferOwnerParam) error {
-	if !s.IsOwnerUser(param.GroupId, userId) {
-		return errors.New("param.error")
-	}
-	return db.RDB.Transaction(func(tx *gorm.DB) error {
+	err := changeGroup(param.GroupId, func(tx *gorm.DB, group *basicModel.Group) error {
+		if group.OwnerUserID != userId || basicDao.GroupMemberDao.GetGroupMemberByGroupIdAndUserId(tx, group.ID, param.NewOwnerId) == nil {
+			return errors.New("param.error")
+		}
 		// 转让群主
 		if err := basicDao.GroupDao.UpdateOwnerUserId(tx, param.GroupId, param.NewOwnerId); err != nil {
 			return err
@@ -288,19 +375,24 @@ func (s groupService) TransferOwner(userId string, param *basicParam.GroupTransf
 		}
 		return nil
 	})
+	if err == nil {
+		notifyGroupRoster(userId, param.GroupId)
+	}
+	return err
 }
 
 func (s groupService) LeaveGroup(userId string, param *basicParam.GroupLeaveParam) error {
-	if s.IsOwnerUser(param.GroupId, userId) {
-		return nil
-	}
-	if !s.IsGroupMember(param.GroupId, userId) {
-		return errors.New("param.error")
-	}
-	adminIds := basicDao.GroupMemberDao.GetAdminUserIdsByGroupId(db.RDB, param.GroupId)
-	err := db.RDB.Transaction(func(tx *gorm.DB) error {
+	var adminIds []string
+	err := changeGroup(param.GroupId, func(tx *gorm.DB, group *basicModel.Group) error {
+		if group.OwnerUserID == userId || basicDao.GroupMemberDao.GetGroupMemberByGroupIdAndUserId(tx, group.ID, userId) == nil {
+			return errors.New("param.error")
+		}
 		// 移除群成员
 		if err := basicDao.GroupMemberDao.UnscopedRemoveMember(tx, param.GroupId, userId); err != nil {
+			return err
+		}
+		adminIds = basicDao.GroupMemberDao.GetAdminUserIdsByGroupId(tx, param.GroupId)
+		if err := pendingGroupRequests(tx, group.ID).Where("user_id = ?", userId).Update("status", constant.ApplyStatus.Cancel).Error; err != nil {
 			return err
 		}
 		// 更新群员数量
@@ -308,11 +400,11 @@ func (s groupService) LeaveGroup(userId string, param *basicParam.GroupLeavePara
 			return err
 		}
 		// 删除通讯录
-		if err := basicDao.ContactsDao.UnscopedDeleteByUserAndPeerId(tx, userId, param.GroupId); err != nil {
+		if err := basicDao.ContactsDao.DeleteGroupContact(tx, userId, param.GroupId); err != nil {
 			return err
 		}
 		// 删除聊天列表
-		if err := basicDao.ChatDao.UnscopedDeleteByUserIdAndPeerId(tx, userId, param.GroupId); err != nil {
+		if err := basicDao.ChatDao.DeleteGroupChat(tx, userId, param.GroupId); err != nil {
 			return err
 		}
 		return nil
@@ -341,32 +433,34 @@ func (s groupService) LeaveGroup(userId string, param *basicParam.GroupLeavePara
 		})
 	}
 	_ = basicDao.NoticeDao.CreateBatch(db.RDB, notices)
+	notifyGroupChange(userId, param.GroupId, "group_left", []string{userId})
+	notifyGroupRoster(userId, param.GroupId)
 	return nil
 }
 
 func (s groupService) SetAdmin(userId string, param *basicParam.GroupSetAdminParam) error {
-	if !s.IsOwnerUser(param.GroupId, userId) {
-		return errors.New("param.error")
+	err := changeGroup(param.GroupId, func(tx *gorm.DB, group *basicModel.Group) error {
+		if group.OwnerUserID != userId {
+			return errors.New("param.error")
+		}
+		for _, id := range uniqueInvitees(group.OwnerUserID, param.AddAdminList) {
+			if err := basicDao.GroupMemberDao.UpdateMemberRole(tx, group.ID, id, constant.MemberRole.Admin); err != nil {
+				return err
+			}
+		}
+		for _, id := range uniqueInvitees(group.OwnerUserID, param.RemoveAdminList) {
+			if err := tx.Model(&basicModel.GroupMember{}).
+				Where("group_id = ? AND user_id = ? AND member_role = ?", group.ID, id, constant.MemberRole.Admin).
+				Update("member_role", constant.MemberRole.Member).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		notifyGroupRoster(userId, param.GroupId)
 	}
-	// 添加管理员
-	for _, id := range param.AddAdminList {
-		if !s.IsGroupMember(param.GroupId, id) {
-			continue
-		}
-		if err := basicDao.GroupMemberDao.UpdateMemberRole(db.RDB, param.GroupId, id, constant.MemberRole.Admin); err != nil {
-			return err
-		}
-	}
-	// 移除管理员
-	for _, id := range param.RemoveAdminList {
-		if !s.isGroupRole(param.GroupId, id, constant.MemberRole.Admin) {
-			continue
-		}
-		if err := basicDao.GroupMemberDao.UpdateMemberRole(db.RDB, param.GroupId, id, constant.MemberRole.Member); err != nil {
-			return err
-		}
-	}
-	return nil
+	return err
 }
 
 func (s groupService) isGroupRole(groupId string, userId string, role string) bool {

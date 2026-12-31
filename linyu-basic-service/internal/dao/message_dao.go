@@ -104,14 +104,27 @@ func (r messageDao) GetLatestMessagesBySessionID(db *gorm.DB, sessionID string, 
 	return messages
 }
 
+// 雪花 ID 是十进制正 int64，存为字符串。常规 19 位游标仍按复合索引做范围查询。
+const maxMessageIDDigits = 19
+
+func afterMessageID(query *gorm.DB, cursor string) *gorm.DB {
+	if len(cursor) == maxMessageIDDigits {
+		return query.Where("id > ? AND LENGTH(id) = ?", cursor, maxMessageIDDigits)
+	}
+	return query.Where("(LENGTH(id) > ? OR (LENGTH(id) = ? AND id > ?))", len(cursor), len(cursor), cursor)
+}
+
 func (r messageDao) ListMessagesBySessionIDSinceMsgID(db *gorm.DB, sessionID string, sinceMsgId string, limit int) ([]*model.Message, error) {
 	var messages []*model.Message
 	query := db.Where("session_id = ?", sessionID)
 	if sinceMsgId != "" {
-		query = query.Where("id > ?", sinceMsgId)
+		query = afterMessageID(query, sinceMsgId)
 	}
 	if limit > 0 {
 		// 翻页顺序必须与游标比较一致，尤其是同一秒内发送的消息。
+		if len(sinceMsgId) != maxMessageIDDigits {
+			query = query.Order("LENGTH(id) ASC")
+		}
 		query = query.Order("id ASC").Limit(limit)
 	} else {
 		// 兼容旧端，省略 limit 时仍返回所有增量。

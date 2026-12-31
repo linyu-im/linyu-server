@@ -61,6 +61,11 @@ func saveDelivery(tx *gorm.DB, item *delivery, candidate *basicModel.Message, pr
 	if err := basicDao.MessageDao.Create(tx, candidate); err != nil {
 		return nil, err
 	}
+	for i, r := range item.recipients {
+		if item.mentionTargets[r.UserID] {
+			item.recipients[i].MentionID = candidate.ID
+		}
+	}
 	return nil, applyPreviews(tx, candidate, item.recipients, previewTime)
 }
 
@@ -96,15 +101,26 @@ func publishDelivery(bus eventbus.EventBus, data event.WsDataEvent) {
 func (s messageService) SendMessageToSession(currentUserId string, message *basicModel.Message) (*basicModel.Message, error) {
 	q := acquireWriter(message.SessionID)
 	defer q.release(message.SessionID)
-	return q.sendToSession(currentUserId, message)
+	return q.sendToSession(currentUserId, message, nil)
 }
 
-func (q *sendPermit) sendToSession(currentUserId string, message *basicModel.Message) (*basicModel.Message, error) {
+func (q *sendPermit) sendToSession(currentUserId string, message *basicModel.Message, mentions []basicParam.MessageMention) (*basicModel.Message, error) {
+	if message.SceneType == constant.SceneType.Group {
+		q.membership.RLock()
+		defer q.membership.RUnlock()
+	}
 	recipients, err := ChatService.messageRecipients(currentUserId, message, q.sessionWriter)
 	if err != nil {
 		return nil, err
 	}
-	return q.submit(&delivery{userID: currentUserId, message: message, recipients: recipients})
+	item := &delivery{userID: currentUserId, message: message, recipients: recipients}
+	if message.MsgType == constant.MessageType.Text {
+		message.Content, item.mentionTargets, err = textWithMentions(message, mentions, recipients)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return q.submit(item)
 }
 
 func (item *delivery) publish() {
@@ -153,7 +169,7 @@ func (s messageService) SendMessage(userId string, param *basicParam.SendMessage
 		QuoteMsgId:     param.QuoteMsgId,
 	}
 	if err == nil {
-		result, sendErr := q.sendToSession(userId, message)
+		result, sendErr := q.sendToSession(userId, message, param.Mentions)
 		if sendErr != errInvalidGroupMember {
 			return result, sendErr
 		}
@@ -164,7 +180,10 @@ func (s messageService) SendMessage(userId string, param *basicParam.SendMessage
 	message.CreatedAt = localtime.Now()
 	message.Status = "failed"
 	message.FailReason = err.Error()
-	_ = ChatService.SaveOrUpdate(userId, message.ToID, message)
+	// 已离开或解散的群不能因为旧页面重试而重新出现在会话列表。
+	if sceneType != constant.SceneType.Group {
+		_ = ChatService.SaveOrUpdate(userId, message.ToID, message)
+	}
 	return message, nil
 }
 

@@ -30,15 +30,21 @@ func (d *contactsDao) IsContactByUserAndPeer(db *gorm.DB, userId string, peerId 
 	return count > 0
 }
 
+// 单向关系查询兼容未写入类型的旧私聊记录，排除群和企业。
+func friendContact(db *gorm.DB, userId, peerId string) *gorm.DB {
+	return db.Model(&basicModel.Contacts{}).
+		Where("user_id = ? AND peer_id = ?", userId, peerId).
+		Where("(peer_type = ? OR peer_type = '' OR peer_type IS NULL)", constant.ContactsPeerType.Friend)
+}
+
+func (d *contactsDao) DeleteFriend(db *gorm.DB, userId, peerId string) (bool, error) {
+	result := friendContact(db, userId, peerId).Unscoped().Where("deleted_at IS NULL").Delete(&basicModel.Contacts{})
+	return result.RowsAffected > 0, result.Error
+}
+
 func (d *contactsDao) IsFriend(db *gorm.DB, userId string, peerId string) bool {
 	var count int64
-	err := db.Model(&basicModel.Contacts{}).
-		Where(
-			"(user_id = ? AND peer_id = ?)",
-			userId, peerId,
-		).
-		Count(&count).
-		Error
+	err := friendContact(db, userId, peerId).Count(&count).Error
 	if err != nil {
 		return false
 	}
@@ -49,8 +55,8 @@ func (d *contactsDao) IsFriendBothOr(db *gorm.DB, userId string, peerId string) 
 	var count int64
 	err := db.Model(&basicModel.Contacts{}).
 		Where(
-			"(user_id = ? AND peer_id = ?) OR (user_id = ? AND peer_id = ?)",
-			userId, peerId,
+			"peer_type = ? AND ((user_id = ? AND peer_id = ?) OR (user_id = ? AND peer_id = ?))",
+			constant.ContactsPeerType.Friend, userId, peerId,
 			peerId, userId,
 		).
 		Count(&count).
@@ -111,13 +117,17 @@ func (d *contactsDao) ContactsFriendSearch(db *gorm.DB, userId string, keyword s
 	return list, nil
 }
 
+func activeGroupContacts(db *gorm.DB, userId string) *gorm.DB {
+	return db.Table("t_contacts AS c").
+		Select("c.*, g.name AS group_name, g.member_num AS group_member_num").
+		Joins("JOIN t_group g ON g.id = c.peer_id AND g.deleted_at IS NULL").
+		Where("c.user_id = ? AND c.peer_type = ?", userId, constant.ContactsPeerType.Group).
+		Where("EXISTS (SELECT 1 FROM t_group_member gm WHERE gm.group_id = c.peer_id AND gm.user_id = c.user_id AND gm.deleted_at IS NULL)")
+}
+
 func (d *contactsDao) ContactsGroupList(db *gorm.DB, userId string) ([]*basicModel.Contacts, error) {
 	var list []*basicModel.Contacts
-	if err := db.Table("t_contacts AS c").
-		Select("c.*, g.name AS group_name, g.member_num AS group_member_num").
-		Joins("LEFT JOIN t_group g ON g.id = c.peer_id").
-		Where("c.user_id = ? AND c.peer_type = ?", userId, constant.ContactsPeerType.Group).
-		Find(&list).Error; err != nil {
+	if err := activeGroupContacts(db, userId).Find(&list).Error; err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -126,10 +136,7 @@ func (d *contactsDao) ContactsGroupList(db *gorm.DB, userId string) ([]*basicMod
 func (d *contactsDao) ContactsGroupSearch(db *gorm.DB, userId string, keyword string) ([]*basicModel.Contacts, error) {
 	var list []*basicModel.Contacts
 	like := "%" + keyword + "%"
-	if err := db.Table("t_contacts AS c").
-		Select("c.*, g.name AS group_name, g.member_num AS group_member_num").
-		Joins("LEFT JOIN t_group g ON g.id = c.peer_id").
-		Where("c.user_id = ? AND c.peer_type = ?", userId, constant.ContactsPeerType.Group).
+	if err := activeGroupContacts(db, userId).
 		Where("g.name LIKE ? OR g.group_number LIKE ? OR c.remark LIKE ?", like, like, like).
 		Find(&list).Error; err != nil {
 		return nil, err
@@ -182,9 +189,9 @@ func (d *contactsDao) UpdateTagByUserAndPeerId(db *gorm.DB, userId string, peerI
 		Update("tag", tag).Error
 }
 
-func (d *contactsDao) UnscopedDeleteByUserAndPeerId(db *gorm.DB, userId string, peerId string) error {
-	err := db.Unscoped().Where("user_id = ? AND peer_id = ?", userId, peerId).Delete(&basicModel.Contacts{}).Error
-	return err
+func (d *contactsDao) DeleteGroupContact(db *gorm.DB, userId, groupId string) error {
+	return db.Unscoped().Where("user_id = ? AND peer_id = ? AND peer_type = ?", userId, groupId, constant.ContactsPeerType.Group).
+		Delete(&basicModel.Contacts{}).Error
 }
 
 func (d *contactsDao) UnscopedDeleteByGroupId(db *gorm.DB, groupId string) error {

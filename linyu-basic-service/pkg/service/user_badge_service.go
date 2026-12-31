@@ -15,6 +15,27 @@ func newUserBadgeService() *userBadgeService {
 
 type userBadgeService struct{}
 
+// 申请和通知独立加载，只有对外的群聊红点合并展示。
+const groupApplyBadge = "group-apply"
+
+func newerBadgeID(a, b string) string {
+	if len(b) > len(a) || len(b) == len(a) && b > a {
+		return b
+	}
+	return a
+}
+
+func markGroupBadgeRead(userID, code, last string) error {
+	if last == "" {
+		return nil
+	}
+	advanced, err := basicDao.UserBadgeDao.AdvanceLastReadID(db.RDB, userID, code, last)
+	if err == nil && advanced {
+		notifyGroupChange(userID, "", "group_requests_changed", []string{userID})
+	}
+	return err
+}
+
 type badgeConfig struct {
 	code      string
 	countFunc func(string, string) (int64, error)
@@ -30,7 +51,16 @@ var badgeConfigs = []badgeConfig{
 	{
 		code: constant.BadgeCode.GroupNotion,
 		countFunc: func(uid, lastReadId string) (int64, error) {
-			return basicDao.NoticeDao.CountAfterLastReadId(db.RDB, uid, constant.NoticeType.Group, lastReadId)
+			n, err := basicDao.NoticeDao.CountAfterLastReadId(db.RDB, uid, constant.NoticeType.Group, lastReadId)
+			if err != nil {
+				return 0, err
+			}
+			cursor, err := UserBadgeService.getOrCreateBadge(uid, groupApplyBadge)
+			if err != nil {
+				return 0, err
+			}
+			pending, err := basicDao.ApplyDao.CountGroupApplyAfterLastReadId(db.RDB, uid, cursor.LastReadID)
+			return n + pending, err
 		},
 	},
 }

@@ -6,6 +6,7 @@ import (
 	basicDao "github.com/linyu-im/linyu-server/linyu-basic-service/internal/dao"
 	basicModel "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/model"
 	basicParam "github.com/linyu-im/linyu-server/linyu-basic-service/pkg/param"
+	"github.com/linyu-im/linyu-server/linyu-common/pkg/constant"
 	"github.com/linyu-im/linyu-server/linyu-common/pkg/db"
 	"gorm.io/gorm"
 )
@@ -75,19 +76,22 @@ func (s *contactsService) UpdateTag(userId string, param *basicParam.ContactsUpd
 }
 
 func (s *contactsService) ContactsFriendDelete(currentUserId string, param *basicParam.ContactsFriendDeleteParam) error {
-	if !s.IsFriend(currentUserId, param.UserId) {
-		return errors.New("param.error")
-	}
-	err := db.RDB.Transaction(func(tx *gorm.DB) error {
-		// 删除通讯录关系
-		if err := basicDao.ContactsDao.UnscopedDeleteByUserAndPeerId(tx, currentUserId, param.UserId); err != nil {
+	err := friendWrite(currentUserId, param.UserId, false, func(tx *gorm.DB) error {
+		deleted, err := basicDao.ContactsDao.DeleteFriend(tx, currentUserId, param.UserId)
+		if err != nil {
 			return err
+		}
+		if !deleted {
+			return errors.New("param.error")
 		}
 		// 删除聊天列表
-		if err := basicDao.ChatDao.UnscopedDeleteByUserIdAndPeerId(tx, currentUserId, param.UserId); err != nil {
+		if err := basicDao.ChatDao.DeletePrivateChat(tx, currentUserId, param.UserId); err != nil {
 			return err
 		}
-		return nil
+		return pendingFriends(tx, currentUserId, param.UserId, true).Update("status", constant.ApplyStatus.Cancel).Error
 	})
+	if err == nil {
+		notifyFriendChange(currentUserId, currentUserId)
+	}
 	return err
 }

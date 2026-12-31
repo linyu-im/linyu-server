@@ -33,6 +33,8 @@ common:
   internal-error: "Internal server error"
 
 basic:
+  moment:
+    unavailable: "This post has been deleted or is no longer visible."
   contacts:
     rel-already-exists: "Relationship already exists"
     rel-no-exists: "Relationship does not exist"

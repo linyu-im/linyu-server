@@ -91,13 +91,24 @@ func (s momentService) PageMoment(
 	return result, nil
 }
 
-func (s momentService) MomentLikeAdd(userId string, momentId string) (*basicModel.MomentLike, error) {
-	moment := basicDao.MomentDao.GetMomentById(db.RDB, momentId)
-	if moment == nil {
-		return nil, errors.New("param.error")
+// 详情可能来自缓存。提交互动前按当前的可见范围、过期设置和好友关系重新判断。
+func interactionMoment(userId, momentId string) (*basicModel.Moment, error) {
+	moment, err := basicDao.MomentDao.GetVisibleMomentById(db.RDB, userId, momentId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, errors.New("basic.moment.unavailable")
 	}
-	if !ContactsService.IsFriendBothAnd(moment.UserID, userId) {
+	if err != nil {
+		return nil, err
+	}
+	if moment.UserID != userId && !ContactsService.IsFriendBothAnd(moment.UserID, userId) {
 		return nil, errors.New("basic.contacts.rel-no-exists")
+	}
+	return moment, nil
+}
+
+func (s momentService) MomentLikeAdd(userId string, momentId string) (*basicModel.MomentLike, error) {
+	if _, err := interactionMoment(userId, momentId); err != nil {
+		return nil, err
 	}
 	like := basicDao.MomentLikeDao.GetByUserIdAndMomentId(db.RDB, userId, momentId)
 	if like != nil {
@@ -116,12 +127,9 @@ func (s momentService) MomentLikeCancel(userId string, momentId string) error {
 }
 
 func (s momentService) MomentCommentAdd(userId string, p *param.MomentCommentAddParam) (*basicModel.MomentComment, error) {
-	moment := basicDao.MomentDao.GetMomentById(db.RDB, p.MomentId)
-	if moment == nil {
-		return nil, errors.New("param.error")
-	}
-	if !ContactsService.IsFriendBothAnd(moment.UserID, userId) {
-		return nil, errors.New("basic.contacts.rel-no-exists")
+	moment, err := interactionMoment(userId, p.MomentId)
+	if err != nil {
+		return nil, err
 	}
 	comment := &basicModel.MomentComment{
 		ID:       utils.GenerateSfIDString(),
@@ -131,17 +139,17 @@ func (s momentService) MomentCommentAdd(userId string, p *param.MomentCommentAdd
 	}
 	if p.ParentID != "" {
 		parentComment := basicDao.MomentCommentDao.GetById(db.RDB, p.ParentID)
-		if parentComment != nil {
-			comment.ReplyUserID = parentComment.UserID
-			comment.ParentID = parentComment.ID
-			user := basicDao.UserDao.GetUserById(db.RDB, comment.ReplyUserID)
-			if user != nil {
-				comment.ReplyUsername = user.Username
-			}
+		if parentComment == nil || parentComment.MomentID != moment.ID {
+			return nil, errors.New("param.error")
+		}
+		comment.ReplyUserID = parentComment.UserID
+		comment.ParentID = parentComment.ID
+		user := basicDao.UserDao.GetUserById(db.RDB, comment.ReplyUserID)
+		if user != nil {
+			comment.ReplyUsername = user.Username
 		}
 	}
-	err := basicDao.MomentCommentDao.Create(db.RDB, comment)
-	if err != nil {
+	if err := basicDao.MomentCommentDao.Create(db.RDB, comment); err != nil {
 		return nil, err
 	}
 	return basicDao.MomentCommentDao.GetById(db.RDB, comment.ID), nil

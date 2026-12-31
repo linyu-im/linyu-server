@@ -276,7 +276,8 @@ func (s *userService) UpdateProfile(userId string, param *basicParam.UserUpdateP
 	if param.Birthday != "" {
 		fields["birthday"] = param.Birthday
 	}
-	if param.Signature != "" {
+	// Older clients send empty fields for unrelated profile edits.
+	if param.Signature != "" || param.ClearSignature {
 		fields["signature"] = param.Signature
 	}
 	if param.Location != "" {

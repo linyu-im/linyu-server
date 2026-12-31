@@ -6,17 +6,19 @@ import (
 	"github.com/linyu-im/linyu-server/linyu-basic-service/pkg/model"
 )
 
+type MessageMention struct {
+	Id          string `json:"id"`
+	MentionType string `json:"mentionType"`
+}
+
 type SendMessageToUserParam struct {
-	SessionId   string          `json:"sessionId" binding:"required"`
-	ClientMsgId string          `json:"clientMsgId" binding:"omitempty,max=128"`
-	MsgType     string          `json:"msgType" binding:"required"`
-	Content     json.RawMessage `json:"content" binding:"required"`
-	IsShowTime  bool            `json:"isShowTime"`
-	QuoteMsgId  string          `json:"quoteMsgId"`
-	Mentions    []struct {
-		Id          string `json:"id"`
-		MentionType string `json:"mentionType"`
-	} `json:"mentions"`
+	SessionId   string           `json:"sessionId" binding:"required"`
+	ClientMsgId string           `json:"clientMsgId" binding:"omitempty,max=128"`
+	MsgType     string           `json:"msgType" binding:"required"`
+	Content     json.RawMessage  `json:"content" binding:"required"`
+	IsShowTime  bool             `json:"isShowTime"`
+	QuoteMsgId  string           `json:"quoteMsgId"`
+	Mentions    []MessageMention `json:"mentions"`
 }
 
 type SendMessageToGroupParam struct {

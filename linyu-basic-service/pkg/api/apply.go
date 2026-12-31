@@ -17,12 +17,25 @@ func init() {
 	route.Register("POST", "/basic/v1/apply/list/friend", ApplyFriendListHandler)
 	route.Register("POST", "/basic/v1/apply/list/group", ApplyGroupListHandler)
 	route.Register("POST", "/basic/v1/apply/add/group", ApplyAddGroupHandler)
+	route.Register("POST", "/basic/v1/apply/agree/group", ApplyAgreeGroupHandler)
+}
+
+func ApplyAgreeGroupHandler(c *gin.Context) {
+	param := &basicParam.ApplyAgreeFriendParam{}
+	if !utils.ShouldBindBodyWithJSONAndValidate(c, param) {
+		return
+	}
+	if err := basicService.ApplyService.DecideGroup(c.GetString("userId"), param.ApplyId, true); err != nil {
+		response.Fail(c, err.Error())
+		return
+	}
+	response.Ok(c)
 }
 
 // ApplyFriendListHandler 好友申请友列表
 func ApplyFriendListHandler(c *gin.Context) {
 	currentUserId := c.GetString("userId")
-	applyList, err := basicService.ApplyService.ApplyFriendList(currentUserId)
+	applyList, err := basicService.ApplyService.FriendRequests(currentUserId, c.Query("peek") != "1")
 	if err != nil {
 		response.Fail(c, err.Error())
 		return
@@ -30,10 +43,20 @@ func ApplyFriendListHandler(c *gin.Context) {
 	response.Ok(c, applyList)
 }
 
+func markGroupRequestsRead(c *gin.Context) bool {
+	// 旧移动端会在后台预取；旧桌面端仅进入通知页时请求。
+	device := c.GetString("device")
+	if device == "" {
+		device = c.GetHeader("device")
+	}
+	peek := c.Query("peek")
+	return peek == "0" || (peek == "" && device != "mobile")
+}
+
 // ApplyGroupListHandler 群聊申请列表
 func ApplyGroupListHandler(c *gin.Context) {
 	currentUserId := c.GetString("userId")
-	applyList, err := basicService.ApplyService.ApplyGroupList(currentUserId)
+	applyList, err := basicService.ApplyService.GroupRequests(currentUserId, markGroupRequestsRead(c))
 	if err != nil {
 		response.Fail(c, err.Error())
 		return

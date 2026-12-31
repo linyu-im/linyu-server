@@ -16,14 +16,17 @@ func newNoticeService() *noticeService {
 type noticeService struct{}
 
 func (s *noticeService) GroupList(userId string) ([]*basicModel.Notice, error) {
+	return s.GroupNotices(userId, true)
+}
+
+func (s *noticeService) GroupNotices(userId string, markRead bool) ([]*basicModel.Notice, error) {
 	list, err := basicDao.NoticeDao.ListByUserIdAndType(db.RDB, userId, constant.NoticeType.Group)
-	if err != nil {
-		return nil, err
+	if err != nil || !markRead {
+		return list, err
 	}
-	lastReadId := "0"
-	if len(list) > 0 {
-		lastReadId = list[0].ID
+	var last string
+	for _, item := range list {
+		last = newerBadgeID(last, item.ID)
 	}
-	_ = basicDao.UserBadgeDao.UpsertLastReadID(db.RDB, userId, constant.BadgeCode.GroupNotion, lastReadId)
-	return list, nil
+	return list, markGroupBadgeRead(userId, constant.BadgeCode.GroupNotion, last)
 }
